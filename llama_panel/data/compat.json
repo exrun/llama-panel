@@ -1,0 +1,17 @@
+{
+  "rules": [
+    {
+      "id": "kv-q4_0-both",
+      "title": "K 和 V 缓存同时用 q4_0 可能导致输出乱码",
+      "detail": "在 ROCm（gfx906）配合 llama-server b95d4dc 时观察到：K、V 缓存都为 q4_0 会让模型输出乱码，网页端表现为 peg-native / grammar 报错。把 V 改为 f16（K 保持 q4_0）或两者都用 q8_0 即可恢复正常；其他环境也建议遇到乱码时先检查这里。",
+      "backends": ["hip"],
+      "docs": "docs/known-issues.md#kv-cache-quantization",
+      "when": {
+        "params": {
+          "kv_type_k": "q4_0",
+          "kv_type_v": "q4_0"
+        }
+      }
+    }
+  ]
+}

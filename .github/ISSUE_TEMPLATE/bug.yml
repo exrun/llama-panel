@@ -1,0 +1,50 @@
+name: Bug report
+description: Something does not work as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please remove API keys and tokens from logs before pasting.
+  - type: input
+    id: version
+    attributes:
+      label: llama-panel version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Ubuntu / Debian
+        - Arch Linux
+        - Other Linux
+        - Windows
+        - macOS
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and backend
+      placeholder: "e.g. AMD Radeon Pro VII (ROCm 6.3), NVIDIA RTX 4070 (CUDA 12.6), CPU only"
+  - type: input
+    id: llamacpp
+    attributes:
+      label: llama.cpp version / commit
+      description: Shown on the Versions page (e.g. build 13748, commit b95d4dc)
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Steps to reproduce, expected result, actual result.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or command line
+      description: Panel log (`~/.local/state/llama-panel/logs/`), the generated llama-server command, error output.
+      render: text

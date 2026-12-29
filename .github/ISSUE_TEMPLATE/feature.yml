@@ -1,0 +1,31 @@
+name: Feature request
+description: Suggest an idea or improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How would you like it to work? Alternatives considered?
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Repositories / git sync
+        - Builds / backends
+        - Versions
+        - Models / scanning
+        - Presets / parameters
+        - Run / server supervision
+        - UI / UX
+        - Packaging / platform support
+        - Documentation
+        - Other

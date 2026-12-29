@@ -1,0 +1,60 @@
+{
+  "rules": [
+    {
+      "pattern": "Could not find a package configuration file provided by \"hip\"",
+      "hint": "CMake 找不到 ROCm。检查 hipcc 是否安装，以及 hipconfig -R 输出的路径。"
+    },
+    {
+      "pattern": "hip/hip_runtime\\.h: No such file",
+      "hint": "找不到 HIP 头文件。ROCm 安装不完整，或 CMAKE_HIP_COMPILER 指向了错误的 clang。"
+    },
+    {
+      "pattern": "glslc.*(not found|No such file)|Failed to run glslc",
+      "hint": "Vulkan 需要着色器编译器：sudo apt install glslc"
+    },
+    {
+      "pattern": "vulkan/vulkan\\.h: No such file",
+      "hint": "缺少 Vulkan 开发头文件：sudo apt install libvulkan-dev"
+    },
+    {
+      "pattern": "invalid target ID|unsupported target|unknown target",
+      "hint": "当前 ROCm 不支持这个 gfx 架构。换一个 GPU_TARGETS，或升级 ROCm。"
+    },
+    {
+      "pattern": "No space left on device",
+      "hint": "磁盘空间不足，清理后再编译。"
+    },
+    {
+      "pattern": "cc1plus.*(Killed|internal compiler error)|Killed signal terminated program",
+      "hint": "编译器被系统杀掉，通常是内存不足。把构建并发降到 4~8 再试。"
+    },
+    {
+      "pattern": "fatal: unable to access|Could not resolve host|Failed to connect",
+      "hint": "网络或代理问题。仓库的 git insteadOf 配置可能失效，检查代理是否在运行。"
+    },
+    {
+      "pattern": "unknown projector type",
+      "hint": "当前 llama.cpp 版本不认识这个 mmproj。把预设里的 mmproj 设为「（无）」先跑纯文本，或更新 / 重新编译 llama.cpp。"
+    },
+    {
+      "pattern": "out of memory|CUDA error: out of memory|failed to allocate|alloc failed",
+      "hint": "显存或内存不足：降低 -ngl、上下文长度或批大小，或把 KV 缓存改成 q8_0 / q4_0。"
+    },
+    {
+      "pattern": "address already in use|failed to bind",
+      "hint": "端口被占用，换一个端口再启动。"
+    },
+    {
+      "pattern": "failed to load model|error loading model",
+      "hint": "模型加载失败，检查模型路径、量化类型是否被当前版本支持。"
+    },
+    {
+      "pattern": "Permission denied",
+      "hint": "权限不足，检查目录所有者或是否误用了 sudo 生成的构建目录。"
+    },
+    {
+      "pattern": "CMake Error: Error: generator : Ninja",
+      "hint": "找不到 Ninja。安装 ninja-build，或把生成器改成 Unix Makefiles。"
+    }
+  ]
+}

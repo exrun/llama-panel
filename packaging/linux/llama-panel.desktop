@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=llama.cpp Panel
+Name[zh_CN]=llama.cpp 面板
+GenericName=Llama.cpp Manager
+GenericName[zh_CN]=llama.cpp 管理器
+Comment=Manage llama.cpp repositories, builds, models and run presets
+Comment[zh_CN]=管理 llama.cpp 仓库、构建、模型与运行参数
+Exec=llama-panel
+Icon=llama-panel
+Terminal=false
+Categories=Development;
+Keywords=llama;llama.cpp;gguf;llm;rocm;hip;vulkan;cuda;metal;
+StartupNotify=true
+StartupWMClass=io.github.exrun.LlamaPanel

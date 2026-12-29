@@ -1,0 +1,25 @@
+# Maintainer: exrun <exrun@users.noreply.github.com>
+pkgname=llama-panel
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Desktop manager for llama.cpp repositories, builds, models and presets"
+arch=('any')
+url="https://github.com/exrun/llama-panel"
+license=('MIT')
+depends=('python' 'python-gobject' 'gtk4' 'libadwaita')
+optdepends=(
+  'git: repository sync'
+  'cmake: build profiles'
+  'ninja: faster builds'
+  'glslc: Vulkan backend'
+  'vulkan-headers: Vulkan backend'
+  'rocminfo: ROCm detection'
+)
+# Update sha256sums on each release (skipped for the development PKGBUILD).
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "$pkgname-$pkgver"
+  make install PREFIX=/usr DESTDIR="$pkgdir"
+}

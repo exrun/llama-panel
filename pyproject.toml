@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llama-panel"
+dynamic = ["version"]
+description = "Desktop manager for llama.cpp: repositories, builds, models and run presets"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "llama-panel contributors" }]
+keywords = ["llama.cpp", "gguf", "gtk4", "libadwaita", "llm"]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Environment :: X11 Applications :: GTK",
+  "Operating System :: POSIX :: Linux",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.urls]
+Homepage = "https://github.com/exrun/llama-panel"
+Repository = "https://github.com/exrun/llama-panel"
+Issues = "https://github.com/exrun/llama-panel/issues"
+
+[project.scripts]
+llama-panel = "llama_panel.app:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "llama_panel.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["llama_panel*"]
+
+[tool.setuptools.package-data]
+llama_panel = ["data/*.json", "ui/*.css"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+extend-exclude = ["dist", "packaging"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"llama_panel/app.py" = ["E402"]
+"llama_panel/ui/*.py" = ["E402"]

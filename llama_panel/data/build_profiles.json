@@ -1,0 +1,51 @@
+{
+  "backends": {
+    "hip": {
+      "label": "ROCm / HIP",
+      "short": "ROCm",
+      "desc": "AMD 显卡（gfx 架构），可跑满显存带宽",
+      "os": ["linux", "windows"],
+      "cmake": {
+        "GGML_HIP": "ON",
+        "GPU_TARGETS": "${arch}",
+        "CMAKE_HIP_COMPILER": "${hip_clang}",
+        "GGML_HIP_NO_VMM": "ON",
+        "GGML_HIP_GRAPHS": "ON"
+      }
+    },
+    "vulkan": {
+      "label": "Vulkan",
+      "short": "Vulkan",
+      "desc": "跨厂商 GPU（AMD / NVIDIA / Intel），需要 glslc",
+      "os": ["linux", "windows", "darwin"],
+      "cmake": {
+        "GGML_VULKAN": "ON"
+      }
+    },
+    "cuda": {
+      "label": "CUDA",
+      "short": "CUDA",
+      "desc": "NVIDIA 显卡，需要 nvcc",
+      "os": ["linux", "windows"],
+      "cmake": {
+        "GGML_CUDA": "ON"
+      }
+    },
+    "metal": {
+      "label": "Metal",
+      "short": "Metal",
+      "desc": "Apple 芯片 / macOS 默认后端",
+      "os": ["darwin"],
+      "cmake": {
+        "GGML_METAL": "ON"
+      }
+    },
+    "cpu": {
+      "label": "CPU",
+      "short": "CPU",
+      "desc": "只用处理器，兼容性最好",
+      "os": ["linux", "windows", "darwin"],
+      "cmake": {}
+    }
+  }
+}
