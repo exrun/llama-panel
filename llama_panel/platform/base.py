@@ -95,10 +95,11 @@ class Platform:
 
     # -- binaries / environment ---------------------------------------------
     def exe_suffix(self) -> str:
-        return ".exe" if os.name == "nt" else ""
+        # Determined by the adapter class, not by the host OS (keeps adapter tests portable).
+        return ""
 
     def lib_env_var(self) -> str:
-        return "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
+        return "LD_LIBRARY_PATH"
 
     def prepend_lib_path(self, env: dict, bindir: Path) -> None:
         """Make the libraries shipped next to llama-server discoverable."""
