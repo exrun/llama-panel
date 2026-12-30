@@ -109,12 +109,21 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          fail() {
+            local msg="${1//%/\%25}"
+            msg="${msg//$'\r'/}"
+            msg="${msg//$'\n'/%0A}"
+            echo "::error title=publish release::${msg}"
+            exit 1
+          }
           tag="${GITHUB_REF_NAME}"
           prerelease=""
           case "$tag" in *-*) prerelease="--prerelease" ;; esac
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/* --clobber
+            out=$(gh release upload "$tag" dist/* --clobber 2>&1) || fail "gh release upload failed: ${out}"
           else
-            gh release create "$tag" dist/* --title "llama-panel $tag" --generate-notes $prerelease
+            out=$(gh release create "$tag" dist/* --title "llama-panel $tag" --generate-notes $prerelease 2>&1) || fail "gh release create failed: ${out}"
           fi
+          echo "$out"

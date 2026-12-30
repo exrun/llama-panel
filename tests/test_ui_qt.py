@@ -218,7 +218,14 @@ def test_run_page_start_stop_restart(qapp, tmp_path, monkeypatch):
     fake_server.write_text(
         textwrap.dedent(
             """
-            import http.server, signal, sys, threading
+            import http.server, signal, socketserver, sys, threading
+
+            class FastHTTPServer(http.server.ThreadingHTTPServer):
+                # Skip socket.getfqdn() in server_bind(), which can stall on macOS CI.
+                def server_bind(self):
+                    socketserver.TCPServer.server_bind(self)
+                    self.server_name = "127.0.0.1"
+                    self.server_port = self.server_address[1]
 
             class Handler(http.server.BaseHTTPRequestHandler):
                 def do_GET(self):
@@ -229,7 +236,7 @@ def test_run_page_start_stop_restart(qapp, tmp_path, monkeypatch):
                 def log_message(self, *args):
                     pass
 
-            server = http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler)
+            server = FastHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler)
             def stop(*_args):
                 threading.Thread(target=server.shutdown, daemon=True).start()
             signal.signal(signal.SIGINT, stop)

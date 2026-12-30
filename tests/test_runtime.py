@@ -11,8 +11,17 @@ FAKE_SERVER = textwrap.dedent(
     """
     import http.server
     import signal
+    import socketserver
     import sys
     import threading
+
+    class FastHTTPServer(http.server.ThreadingHTTPServer):
+        # HTTPServer.server_bind calls socket.getfqdn(), which can block for a long time
+        # on macOS CI runners before the server starts listening.
+        def server_bind(self):
+            socketserver.TCPServer.server_bind(self)
+            self.server_name = "127.0.0.1"
+            self.server_port = self.server_address[1]
 
     port = int(sys.argv[1])
     mode = sys.argv[2] if len(sys.argv) > 2 else "ok"
@@ -34,7 +43,7 @@ FAKE_SERVER = textwrap.dedent(
         def log_message(self, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = FastHTTPServer(("127.0.0.1", port), Handler)
 
     def stop(*_args):
         threading.Thread(target=server.shutdown, daemon=True).start()
