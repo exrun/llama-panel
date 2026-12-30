@@ -50,6 +50,79 @@ def test_default_generator_prefers_visual_studio_on_windows():
     assert builder._default_generator(info) == "Ninja"
 
 
+def test_default_generator_uses_detected_visual_studio_version():
+    info = {
+        "platform": "windows",
+        "tools": {
+            "ninja": {"path": "", "version": ""},
+            "cl": {"path": "", "version": ""},
+            "msvc": {
+                "path": "C:/cl.exe",
+                "generator": "Visual Studio 18 2026",
+                "generators": ["Visual Studio 18 2026"],
+            },
+        },
+    }
+    assert builder._default_generator(info) == "Visual Studio 18 2026"
+
+
+def test_effective_generator_falls_back_when_configured_generator_is_unavailable():
+    info = {
+        "platform": "windows",
+        "tools": {
+            "msvc": {
+                "generator": "Visual Studio 18 2026",
+                "generators": ["Visual Studio 18 2026", "Visual Studio 17 2022"],
+            }
+        },
+    }
+    assert (
+        builder._effective_generator({"generator": "Visual Studio 17 2022"}, info) == "Visual Studio 17 2022"
+    )
+    assert (
+        builder._effective_generator({"generator": "Visual Studio 16 2019"}, info) == "Visual Studio 18 2026"
+    )
+    assert builder._effective_generator({"generator": "Ninja"}, info) == "Ninja"
+    assert (
+        builder._effective_generator({"generator": "Visual Studio 16 2019"}, {"platform": "linux"})
+        == "Visual Studio 16 2019"
+    )
+
+
+def test_build_env_adds_msvc_utf8_flag_on_windows_only():
+    env = {}
+    builder._add_msvc_utf8_option(env, {"platform": "windows"})
+    assert env["CL"] == "/utf-8"
+    env = {"CL": "/DNDEBUG"}
+    builder._add_msvc_utf8_option(env, {"platform": "windows"})
+    assert env["CL"] == "/DNDEBUG /utf-8"
+    env = {"CL": "/utf-8 /DNDEBUG"}
+    builder._add_msvc_utf8_option(env, {"platform": "windows"})
+    assert env["CL"] == "/utf-8 /DNDEBUG"
+    env = {"CL": "/source-charset:utf-8"}
+    builder._add_msvc_utf8_option(env, {"platform": "windows"})
+    assert env["CL"] == "/source-charset:utf-8"
+    env = {}
+    builder._add_msvc_utf8_option(env, {"platform": "linux"})
+    assert "CL" not in env
+
+
+def test_clear_stale_cmake_cache_when_generator_changes(tmp_path):
+    build = tmp_path / "build"
+    (build / "CMakeFiles").mkdir(parents=True)
+    (build / "CMakeFiles" / "stale.txt").write_text("x", encoding="utf-8")
+    (build / "CMakeCache.txt").write_text(
+        "CMAKE_GENERATOR:INTERNAL=Visual Studio 17 2022\nCMAKE_BUILD_TYPE:STRING=Release\n",
+        encoding="utf-8",
+    )
+    assert builder._cached_generator(build) == "Visual Studio 17 2022"
+    assert builder._clear_generator_cache(build) is True
+    assert not (build / "CMakeCache.txt").exists()
+    assert not (build / "CMakeFiles").exists()
+    assert builder._cached_generator(build) == ""
+    assert builder._clear_generator_cache(build) is False
+
+
 def test_resolve_vars_cuda_arch():
     info = {"rocm": {"path": "", "clang": ""}, "cuda": {"arch": "89"}}
     variables = builder.resolve_vars({"backend": "cuda", "arch": "", "native": True}, info)

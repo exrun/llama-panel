@@ -8,6 +8,7 @@ Line Tools on macOS.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import platform as _platform
 import shlex
@@ -50,7 +51,10 @@ CMAKE_ASSET_SUFFIX = {
 }
 
 VS_BOOTSTRAPPER_URL = "https://aka.ms/vs/17/release/vs_BuildTools.exe"
-WINGET_PACKAGES = {"cuda": "Nvidia.CUDA", "vulkan": "KhronosGroup.VulkanSDK"}
+WINGET_PACKAGES = {"cuda": "Nvidia.CUDA"}
+VULKAN_SDK_LATEST_URL = "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan_sdk.exe"
+VULKAN_SDK_FILES_URL = "https://vulkan.lunarg.com/sdk/files.json"
+WINGET_ALREADY_INSTALLED_RC = 0x8A15002B  # APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE
 
 # Used only when the GitHub release API cannot be reached through any route/mirror.
 FALLBACK_RELEASES = {
@@ -150,7 +154,7 @@ def _size_admin(component_id: str, key: str) -> tuple[str, bool]:
         return "约 3–5 GB", True
     if component_id == "vulkan":
         if key == "windows":
-            return "约 1–2 GB", True
+            return "约 280 MB", True
         if key == "linux":
             return "约 100–300 MB", True
         return "约 500 MB", False
@@ -192,9 +196,7 @@ def _install_support(component_id: str, key: str, info: dict) -> tuple[bool, str
         return False, "请手动安装 CUDA Toolkit：https://developer.nvidia.com/cuda-downloads"
     if component_id == "vulkan":
         if key == "windows":
-            if _winget_path():
-                return True, ""
-            return False, "未找到 winget，请从 https://vulkan.lunarg.com/sdk/home 下载 Vulkan SDK"
+            return True, ""
         if key == "darwin":
             return False, "请从 https://vulkan.lunarg.com/sdk/home 下载 macOS Vulkan SDK"
         pm = _linux_pm()
@@ -677,6 +679,9 @@ def _run_elevated(job, exe: str, args: list[str], label: str) -> None:
     if rc in (3010, 1641):
         job.add_line("安装程序提示需要重启系统才能完全生效，请重启后再继续。")
         return
+    if rc == WINGET_ALREADY_INSTALLED_RC:
+        job.add_line("winget 报告该软件包已安装或没有可用更新，继续检测实际状态…")
+        return
     if rc != 0:
         tail = "\n".join(job.tail(12)).lower()
         if "canceled" in tail or "cancelled" in tail or "取消" in tail:
@@ -750,29 +755,99 @@ def _install_windows_cuda(job, info: dict, entry: dict) -> None:
     job.progress = _progress_range(job)[1]
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _vulkan_sdk_release(job) -> tuple[str, str, int, str]:
+    """Return (version, url, size, sha256) for the latest Windows x64 Vulkan SDK."""
+    try:
+        data = downloader.fetch_json_fastest(VULKAN_SDK_FILES_URL, timeout=8.0)
+        windows = data.get("windows") or {}
+        versions = [str(version) for version in windows if isinstance(windows[version], dict)]
+
+        def version_key(text: str):
+            return tuple(int(part) for part in text.split(".") if part.isdigit())
+
+        version = max(versions, key=version_key)
+        files = windows[version].get("files") or []
+        sdk_file = next(
+            (
+                item
+                for item in files
+                if item.get("name") == "SDK" and "x64" in str(item.get("file_name", "")).lower()
+            ),
+            None,
+        )
+        if sdk_file is not None:
+            file_name = str(sdk_file.get("file_name") or "")
+            url = (
+                f"https://sdk.lunarg.com/sdk/download/{version}/windows/{file_name}"
+                if file_name
+                else VULKAN_SDK_LATEST_URL
+            )
+            return (
+                version,
+                url,
+                int(sdk_file.get("size") or 0),
+                str(sdk_file.get("sha") or ""),
+            )
+    except Exception as exc:  # noqa: BLE001 - fall back to latest endpoint
+        job.add_line(f"查询 Vulkan SDK 最新版本失败（{exc}），使用 latest 下载地址…")
+    return "latest", VULKAN_SDK_LATEST_URL, 0, ""
+
+
 def _install_windows_vulkan(job, info: dict, entry: dict) -> None:
-    winget = _winget_path()
-    if not winget:
-        raise ToolchainError(entry.get("install_hint") or "未找到 winget，无法自动安装 Vulkan SDK")
+    start_prog, end_prog = _progress_range(job)
+    download_end = start_prog + (end_prog - start_prog) * 0.65
+    job.add_line("查询 LunarG 最新 Vulkan SDK 版本…")
+    version, url, size, sha = _vulkan_sdk_release(job)
+    if version != "latest":
+        job.add_line(f"Vulkan SDK 最新版本：{version}" + (f"（{size / 1048576:.0f} MB）" if size else ""))
+    filename = (
+        f"vulkansdk-windows-X64-{version}.exe" if version != "latest" else "vulkansdk-windows-X64-latest.exe"
+    )
+    exe = _downloads_dir() / filename
+    cached = exe.is_file() and (not size or exe.stat().st_size == size)
+    if cached and sha and _sha256_file(exe).lower() != sha.lower():
+        cached = False
+        exe.unlink(missing_ok=True)
+    if cached:
+        job.add_line("使用已下载的 Vulkan SDK 安装包缓存")
+    else:
+        _download_file(
+            job,
+            url,
+            exe,
+            "Vulkan SDK 安装包",
+            expected_size=size,
+            progress_range=(start_prog, download_end),
+        )
+    if not exe.is_file():
+        raise ToolchainError("Vulkan SDK 安装包下载后不存在，请重试")
+    if sha:
+        job.add_line("校验 Vulkan SDK 安装包 SHA256…")
+        actual = _sha256_file(exe)
+        if actual.lower() != sha.lower():
+            exe.unlink(missing_ok=True)
+            raise ToolchainError("Vulkan SDK 安装包校验失败（文件损坏或不完整），请重试")
+        job.add_line("SHA256 校验通过")
     job.progress = -1.0
-    job.add_line("开始安装 Vulkan SDK（约 1–2 GB，可能需要数分钟，每隔 15 秒会输出等待提示）…")
+    job.add_line("开始安装 Vulkan SDK（约 277 MB，可能需要几分钟；每隔 15 秒会输出等待提示）…")
     _run_elevated(
         job,
-        winget,
-        [
-            "install",
-            "--id",
-            WINGET_PACKAGES["vulkan"],
-            "-e",
-            "--source",
-            "winget",
-            "--accept-package-agreements",
-            "--accept-source-agreements",
-            "--silent",
-        ],
+        str(exe),
+        ["install", "--accept-licenses", "--default-answer", "--confirm-command"],
         "Vulkan SDK",
     )
-    job.progress = _progress_range(job)[1]
+    job.progress = end_prog
 
 
 def _absolute_argv(argv: list[str]) -> list[str]:
@@ -1085,7 +1160,9 @@ def install_and_verify(job, component_ids: list[str], info: dict | None = None) 
             job.add_line(f"✗ 仍未检测到 {verified['label']}：{verified['detail']}")
             still_missing.append(verified)
     if still_missing:
-        labels = "、".join(item["label"] for item in still_missing)
-        raise ToolchainError(f"安装完成但仍未检测到 {labels}。请尝试重启面板后重新检测。")
+        labels = "、".join(
+            f"{item['label']}（{item.get('missing_detail') or item['detail']}）" for item in still_missing
+        )
+        raise ToolchainError(f"安装完成但仍未检测到：{labels}。请尝试重启面板后重新检测。")
     job.progress = 1.0
     return info2

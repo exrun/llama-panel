@@ -90,6 +90,12 @@ def test_windows_refresh_path_includes_managed_tools_and_registry_dirs(clean_dir
 def test_windows_path_refresh_ignores_untrusted_mount_points(clean_dir_env, tmp_path, monkeypatch):
     _set_home(monkeypatch, tmp_path)
     clean_dir_env.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    # Isolate detection from tools installed on the host (CUDA Toolkit, registry PATH, etc.).
+    clean_dir_env.setenv("ProgramFiles", str(tmp_path / "pf"))
+    clean_dir_env.setenv("ProgramFiles(x86)", str(tmp_path / "pf86"))
+    for name in list(os.environ):
+        if name in ("CUDA_PATH", "CUDA_HOME") or name.startswith("CUDA_PATH_V"):
+            monkeypatch.delenv(name, raising=False)
     untrusted = str(tmp_path / "nvm" / ".nodejs")
     clean_dir_env.setenv("PATH", os.pathsep.join([untrusted, str(tmp_path)]))
     real_isdir = os.path.isdir
@@ -101,6 +107,7 @@ def test_windows_path_refresh_ignores_untrusted_mount_points(clean_dir_env, tmp_
 
     monkeypatch.setattr(base.os.path, "isdir", fake_isdir)
     platform = WindowsPlatform()
+    monkeypatch.setattr(platform, "_registry_path_entries", lambda: [])
     assert base.is_dir_safe(untrusted) is False
     assert base.is_file_safe(untrusted) is False
     platform._prepend_env_path([untrusted])
@@ -128,6 +135,57 @@ def test_windows_probe_msvc_finds_cl(monkeypatch, tmp_path):
     assert info["path"] == str(cl)
     assert info["version"] == "14.44.35207"
     assert info["install_path"] == str(install)
+
+
+def test_windows_probe_msvc_maps_visual_studio_versions_to_generators(monkeypatch, tmp_path):
+    install = tmp_path / "VS"
+    cl = install / "VC" / "Tools" / "MSVC" / "14.51.36231" / "bin" / "Hostx64" / "x64" / "cl.exe"
+    cl.parent.mkdir(parents=True)
+    cl.write_text("", encoding="utf-8")
+
+    def fake_run(cmd, timeout=10, env=None):
+        assert cmd[0] == "vswhere.exe"
+        if "installationVersion" in cmd:
+            return 0, "18.8.12021.73\n17.14.37411.7\n"
+        return 0, str(install)
+
+    monkeypatch.setattr("llama_panel.platform.windows.run", fake_run)
+    info = WindowsPlatform()._probe_msvc("vswhere.exe")
+    assert info["generator"] == "Visual Studio 18 2026"
+    assert info["generators"] == ["Visual Studio 18 2026", "Visual Studio 17 2022"]
+
+
+def test_windows_cuda_sets_versioned_path_for_msbuild(monkeypatch, tmp_path):
+    root = tmp_path / "v13.5"
+    nvcc = root / "bin" / "nvcc.exe"
+    nvcc.parent.mkdir(parents=True)
+    nvcc.write_text("", encoding="utf-8")
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "pf"))
+    monkeypatch.setenv("CUDA_PATH", str(root))
+    for name in list(os.environ):
+        if name.startswith("CUDA_PATH_V"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(
+        "llama_panel.platform.windows.shutil.which", lambda name: str(nvcc) if name == "nvcc" else None
+    )
+    monkeypatch.setattr("llama_panel.platform.windows.run", lambda *a, **k: (0, "release 13.5, V13.5.79"))
+    platform = WindowsPlatform()
+    monkeypatch.setattr(platform, "nvidia_gpus", lambda: [])
+    monkeypatch.setattr(platform, "_refresh_environment_path", lambda: None)
+    info = platform.cuda()
+    assert info["installed"] is True
+    assert info["version"] == "13.5"
+    assert os.environ["CUDA_PATH_V13_5"] == str(root)
+
+
+def test_visual_studio_generators_ignores_unknown_versions():
+    from llama_panel.platform.windows import visual_studio_generators
+
+    assert visual_studio_generators(["17.14.2", "18.8.1", "14.0", "", "garbage"]) == [
+        "Visual Studio 18 2026",
+        "Visual Studio 17 2022",
+    ]
+    assert visual_studio_generators([]) == []
 
 
 def test_darwin_without_xcode_ignores_usr_bin_shims(monkeypatch, tmp_path, clean_dir_env):

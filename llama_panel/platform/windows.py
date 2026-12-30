@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -18,6 +19,30 @@ from .base import Platform, _list_dir_safe, first_line, is_dir_safe, is_file_saf
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+VS_REQUIREMENT = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+
+# Visual Studio installationVersion major -> CMake generator name.
+VS_GENERATORS = {
+    18: "Visual Studio 18 2026",
+    17: "Visual Studio 17 2022",
+    16: "Visual Studio 16 2019",
+    15: "Visual Studio 15 2017",
+}
+
+
+def visual_studio_generators(versions: list[str]) -> list[str]:
+    """Map vswhere installationVersion values to CMake generators, newest first."""
+    found: dict[int, str] = {}
+    for version in versions:
+        match = re.match(r"\s*(\d+)", str(version or ""))
+        if not match:
+            continue
+        major = int(match.group(1))
+        generator = VS_GENERATORS.get(major)
+        if generator:
+            found.setdefault(major, generator)
+    return [found[major] for major in sorted(found, reverse=True)]
 
 
 def _powershell(command: str, timeout: float = 10) -> tuple[int, str]:
@@ -312,10 +337,10 @@ class WindowsPlatform(Platform):
             for child in sorted(_list_dir_safe(cuda_root), reverse=True):
                 if child.name.startswith("v"):
                     extra.append(child / "bin")
-        vulkan_root = program_files / "VulkanSDK"
-        if is_dir_safe(vulkan_root):
-            for child in sorted(_list_dir_safe(vulkan_root), reverse=True):
-                extra.append(child / "Bin")
+        for vulkan_root in self._vulkan_sdk_roots():
+            if is_dir_safe(vulkan_root):
+                for child in sorted(_list_dir_safe(vulkan_root), reverse=True):
+                    extra.append(child / "Bin")
         current = os.environ.get("PATH", "")
         parts = [str(p) for p in extra if is_dir_safe(p)]
         parts.extend(self._registry_path_entries())
@@ -345,22 +370,11 @@ class WindowsPlatform(Platform):
         return ""
 
     def _probe_msvc(self, vswhere: str) -> dict:
-        info = {"path": "", "version": "", "install_path": ""}
+        info = {"path": "", "version": "", "install_path": "", "generator": "", "generators": []}
         if not vswhere:
             return info
-        rc, out = run(
-            [
-                vswhere,
-                "-latest",
-                "-products",
-                "*",
-                "-requires",
-                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                "-property",
-                "installationPath",
-            ],
-            20,
-        )
+        base_args = [vswhere, "-products", "*", "-requires", VS_REQUIREMENT]
+        rc, out = run([*base_args, "-latest", "-property", "installationPath"], 20)
         install_path = first_line(out) if rc == 0 else ""
         if not install_path or not is_dir_safe(install_path):
             return info
@@ -375,6 +389,14 @@ class WindowsPlatform(Platform):
             info["version"] = cl.parents[3].name
         else:
             info["path"] = install_path
+        # CMake's "Visual Studio 17 2022" generator only accepts VS 17 instances that have the
+        # C++ toolset; machines with only VS 18 Build Tools (2026) need the matching generator.
+        rc_ver, out_ver = run([*base_args, "-all", "-property", "installationVersion"], 20)
+        if rc_ver == 0:
+            generators = visual_studio_generators(out_ver.splitlines())
+            info["generators"] = generators
+            if generators:
+                info["generator"] = generators[0]
         return info
 
     def tools(self) -> dict:
@@ -415,11 +437,17 @@ class WindowsPlatform(Platform):
         self._prepend_env_path([Path(nvcc).parent])
         if not os.environ.get("CUDA_PATH") or not is_dir_safe(os.environ["CUDA_PATH"]):
             os.environ["CUDA_PATH"] = str(root)
+        # MSBuild's CUDA build customizations (used by the Visual Studio generator) locate the
+        # toolkit through the versioned variable (e.g. CUDA_PATH_V13_5), not CUDA_PATH. A GUI app
+        # started before CUDA was installed lacks it, so provide it from the detected root.
+        version_part = re.sub(r"^[vV]", "", root.name)
+        if version_part[:1].isdigit():
+            versioned = "CUDA_PATH_V" + version_part.replace(".", "_")
+            if not os.environ.get(versioned) or not is_dir_safe(os.environ[versioned]):
+                os.environ[versioned] = str(root)
         rc, out = run([nvcc, "--version"], 10)
         version = ""
         if rc == 0:
-            import re
-
             match = re.search(r"release (\d+\.\d+)", out)
             if match:
                 version = match.group(1)
@@ -431,22 +459,35 @@ class WindowsPlatform(Platform):
             "path": str(root),
         }
 
+    def _vulkan_sdk_roots(self) -> list[Path]:
+        """LunarG's default install root is C:\\VulkanSDK\\<version> (not Program Files)."""
+        roots: list[Path] = []
+        drive = os.environ.get("SystemDrive") or "C:"
+        roots.append(Path(f"{drive}\\") / "VulkanSDK")
+        for env_name in ("ProgramFiles", "ProgramFiles(x86)"):
+            value = os.environ.get(env_name)
+            if value:
+                roots.append(Path(value) / "VulkanSDK")
+        return roots
+
     def vulkan(self) -> dict:
         self._refresh_environment_path()
-        program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
         sdk_dir: Path | None = None
         env_sdk = os.environ.get("VULKAN_SDK", "")
         if env_sdk and is_dir_safe(env_sdk):
             sdk_dir = Path(env_sdk)
         if sdk_dir is None:
-            vulkan_root = program_files / "VulkanSDK"
-            if is_dir_safe(vulkan_root):
+            for vulkan_root in self._vulkan_sdk_roots():
+                if not is_dir_safe(vulkan_root):
+                    continue
                 for child in sorted(_list_dir_safe(vulkan_root), reverse=True):
                     if is_file_safe(child / "Include" / "vulkan" / "vulkan.h") or is_file_safe(
                         child / "Bin" / "glslc.exe"
                     ):
                         sdk_dir = child
                         break
+                if sdk_dir is not None:
+                    break
         if sdk_dir is not None:
             os.environ["VULKAN_SDK"] = str(sdk_dir)
             self._prepend_env_path([sdk_dir / "Bin"])

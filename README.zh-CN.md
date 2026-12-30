@@ -93,7 +93,7 @@ make run            # 或 make install（安装到 ~/.local）/ make uninstall
 | CMake | GitHub 官方便携版 zip（无需管理员） | GitHub 官方便携版 tar.gz（无需管理员） | GitHub 官方 universal 包（无需管理员） |
 | C/C++ 编译器 | Visual Studio 2022 Build Tools（VCTools 工作负载 + Windows SDK，UAC） | `build-essential` / `base-devel` / `gcc gcc-c++ make` | Xcode Command Line Tools |
 | CUDA Toolkit | `winget` 包 `Nvidia.CUDA`（UAC） | Ubuntu/Debian 配置 NVIDIA CUDA 官方源（失败回退发行版 `nvidia-cuda-toolkit`），Arch 安装 `cuda`，Fedora 配置官方源 | — |
-| Vulkan SDK | `winget` 包 `KhronosGroup.VulkanSDK`（UAC） | apt 安装 `libvulkan-dev vulkan-tools shaderc/glslc`，pacman 安装 `vulkan-* shaderc` | 手动安装（macOS 原生用 Metal） |
+| Vulkan SDK | 从 LunarG 官方下载安装包（带进度与 SHA256 校验）静默安装（UAC，约 280 MB） | apt 安装 `libvulkan-dev vulkan-tools shaderc/glslc`，pacman 安装 `vulkan-* shaderc` | 手动安装（macOS 原生用 Metal） |
 | ROCm / HIP | 手动安装 HIP SDK | Arch `rocm-hip-sdk`；其它发行版手动 | — |
 
 自动安装的工具会放在系统标准位置或面板数据目录的 `tools/` 下，下载包缓存在 `cache/downloads/`。面板会自动刷新 Windows 注册表 PATH 与常见安装目录，因此即使用 `winget install cmake` 安装时面板已经打开，也会在重新检测或点击编译时识别到。
@@ -102,7 +102,7 @@ make run            # 或 make install（安装到 ~/.local）/ make uninstall
 
 **下载进度**：下载时任务横幅实时显示百分比，日志大约每 5%（或每 2 秒）输出已下载/总大小、当前速度和预计剩余时间。无法显示百分比的阶段（例如 winget 下载安装 CUDA Toolkit）会显示动态进度条、横幅中的已等待时间，并且每 15 秒输出一条等待提示，避免看起来像卡死。
 
-安装前会显示预估大小：CMake 约 60 MB、MinGit 约 50 MB、Vulkan SDK 约 1–2 GB、CUDA 约 3–4 GB、MSVC Build Tools 约 4–8 GB。安装需要联网；取消管理员授权会安全中止。
+安装前会显示预估大小：CMake 约 60 MB、MinGit 约 50 MB、Vulkan SDK 约 280 MB、CUDA 约 3–4 GB、MSVC Build Tools 约 4–8 GB。安装需要联网；取消管理员授权会安全中止。
 
 ## 数据位置
 

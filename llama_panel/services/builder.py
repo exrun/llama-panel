@@ -53,10 +53,12 @@ def _default_generator(info: dict) -> str:
     if key == "windows":
         # Ninja needs cl.exe in PATH (only true inside a VS developer prompt), so a GUI app
         # should default to the Visual Studio generator; it works as soon as our MSVC Build
-        # Tools installer finishes and CMake locates VS via vswhere.
+        # Tools installer finishes and CMake locates VS via vswhere. Match the generator to the
+        # installed Visual Studio version (17 2022, 18 2026, ...) instead of hardcoding 2022.
         if tools.get("ninja", {}).get("path") and tools.get("cl", {}).get("path"):
             return "Ninja"
-        return "Visual Studio 17 2022"
+        msvc = tools.get("msvc") or {}
+        return str(msvc.get("generator") or "") or "Visual Studio 17 2022"
     if tools.get("ninja", {}).get("path"):
         return "Ninja"
     return "Unix Makefiles"
@@ -68,6 +70,61 @@ def is_multi_config(generator: str) -> bool:
         or generator.startswith("Xcode")
         or (generator == "Ninja Multi-Config")
     )
+
+
+def _effective_generator(profile: dict, info: dict) -> str:
+    """Return the profile's generator, or an installed Visual Studio generator if it is unusable."""
+    generator = str(profile.get("generator") or "")
+    if platform_key(info) != "windows" or not generator.startswith("Visual Studio"):
+        return generator
+    msvc = (info.get("tools") or {}).get("msvc") or {}
+    available = [str(item) for item in (msvc.get("generators") or []) if item]
+    if not available and msvc.get("generator"):
+        available = [str(msvc["generator"])]
+    if available and generator not in available:
+        return available[0]
+    return generator
+
+
+def _add_msvc_utf8_option(env: dict, info: dict) -> None:
+    """Tell cl.exe to read sources as UTF-8 on Windows (also for nvcc's CUDA host pass).
+
+    llama.cpp only adds /utf-8 to C/CXX compiles; CUDA headers/sources contain UTF-8 characters,
+    so cl.exe invoked by nvcc otherwise decodes them with the ANSI code page (cp936 on Chinese
+    Windows) and floods the log with C4819 warnings. Options in the CL environment variable are
+    applied to every cl.exe invocation.
+    """
+    if platform_key(info) != "windows":
+        return
+    flags = str(env.get("CL", ""))
+    lowered = flags.lower()
+    if "/utf-8" in lowered or "/source-charset" in lowered:
+        return
+    env["CL"] = f"{flags} /utf-8".strip()
+
+
+def _cached_generator(build_dir: Path) -> str:
+    cache = build_dir / "CMakeCache.txt"
+    try:
+        for line in cache.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("CMAKE_GENERATOR:INTERNAL="):
+                return line.split("=", 1)[1].strip()
+    except OSError:
+        return ""
+    return ""
+
+
+def _clear_generator_cache(build_dir: Path) -> bool:
+    """Delete CMakeCache.txt/CMakeFiles — CMake refuses to reuse a cache made by another generator."""
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.is_file():
+        return False
+    try:
+        cache.unlink()
+    except OSError:
+        return False
+    shutil.rmtree(build_dir / "CMakeFiles", ignore_errors=True)
+    return True
 
 
 def make_profile(repo: dict, backend: str, arch: str, info: dict) -> dict:
@@ -180,6 +237,13 @@ def preflight(profile: dict, repo: dict, info: dict) -> list[dict]:
         add("error", f"仓库目录不存在：{repo['path']}")
     if key == "windows":
         generator = str(profile.get("generator") or "")
+        effective = _effective_generator(profile, info)
+        if generator and effective != generator:
+            add(
+                "warn",
+                f"生成器 {generator} 在本机不可用，将改用 {effective}",
+                "编译时会自动切换并清理旧的 CMake 缓存",
+            )
         if generator == "Ninja" and not (tools.get("cl") or {}).get("path"):
             add(
                 "warn",
@@ -294,17 +358,26 @@ def build(
     cmake = tools["cmake"]["path"]
     build_dir = Path(profile["build_dir"])
     build_dir.mkdir(parents=True, exist_ok=True)
+    generator = _effective_generator(profile, info)
+    configured_generator = str(profile.get("generator") or "")
+    if generator != configured_generator:
+        job.add_line(f"配置的生成器 {configured_generator} 在本机不可用，改用 {generator}")
+    cached_generator = _cached_generator(build_dir)
+    if generator and cached_generator and cached_generator != generator:
+        if _clear_generator_cache(build_dir):
+            job.add_line(f"生成器已从 {cached_generator} 切换为 {generator}，已清理旧 CMake 缓存")
     variables = resolve_vars(profile, info)
 
     env = os.environ.copy()
     env.update({str(k): str(v) for k, v in (profile.get("env") or {}).items()})
+    _add_msvc_utf8_option(env, info)
     if profile.get("backend") == "hip" and info["rocm"]["path"]:
         env.setdefault("HIP_PATH", info["rocm"]["path"])
 
     configure = [cmake, "-S", repo["path"], "-B", str(build_dir)]
-    if profile.get("generator"):
-        configure += ["-G", profile["generator"]]
-        if profile["generator"].startswith("Visual Studio"):
+    if generator:
+        configure += ["-G", generator]
+        if generator.startswith("Visual Studio"):
             configure += ["-A", "x64"]
     configure += [f"-D{key}={value}" for key, value in variables.items()]
 
@@ -320,7 +393,7 @@ def build(
     job.progress = 0.10
     jobs = max(1, int(profile.get("jobs") or 1))
     build_cmd = [cmake, "--build", str(build_dir), "--parallel", str(jobs)]
-    if is_multi_config(str(profile.get("generator") or "")):
+    if is_multi_config(generator):
         build_cmd += ["--config", "Release"]
 
     def on_line(line: str) -> None:

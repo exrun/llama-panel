@@ -74,7 +74,16 @@ def test_parse_macos_proxy():
     assert downloader.parse_macos_proxy("HTTPEnable : 0\n") == []
 
 
+def _isolate_os_proxies(monkeypatch):
+    # OS-level proxy discovery reads the real machine (Windows registry, macOS scutil, GNOME
+    # gsettings); stub it out so the test does not depend on the host's proxy configuration.
+    monkeypatch.setattr(downloader, "_windows_system_proxies", lambda: [])
+    monkeypatch.setattr(downloader, "_macos_system_proxies", lambda: [])
+    monkeypatch.setattr(downloader, "_linux_desktop_proxies", lambda: [])
+
+
 def test_system_proxies_reads_environment(monkeypatch):
+    _isolate_os_proxies(monkeypatch)
     for name in (
         "https_proxy",
         "HTTPS_PROXY",
@@ -88,6 +97,18 @@ def test_system_proxies_reads_environment(monkeypatch):
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
     monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1080")
     assert downloader.system_proxies() == ["http://127.0.0.1:7890"]
+
+
+def test_system_proxies_merges_os_settings_after_environment(monkeypatch):
+    _isolate_os_proxies(monkeypatch)
+    for name in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setattr(downloader, "_windows_system_proxies", lambda: ["http://127.0.0.1:7897"])
+    assert downloader.system_proxies() == ["http://127.0.0.1:7890", "http://127.0.0.1:7897"]
+    assert downloader.system_proxies() == downloader._dedupe_proxies(
+        ["http://127.0.0.1:7890", "http://127.0.0.1:7897"]
+    )
 
 
 def test_build_candidates_orders_mirrors_proxy_direct():

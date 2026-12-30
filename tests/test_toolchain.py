@@ -114,6 +114,100 @@ def test_windows_missing_msvc_is_not_ok():
     assert entries["compiler"]["installable"] is True
 
 
+def test_windows_vulkan_sdk_is_detected_under_drive_root(monkeypatch):
+    monkeypatch.setenv("SystemDrive", "D:")
+    platform = __import__("llama_panel.platform.windows", fromlist=["WindowsPlatform"]).WindowsPlatform()
+    roots = platform._vulkan_sdk_roots()
+    assert roots[0] == Path("D:\\") / "VulkanSDK"
+
+
+def test_windows_vulkan_sdk_release_parsing(monkeypatch):
+    sample = {
+        "windows": {
+            "1.4.363.1": {"files": [{"name": "SDK", "file_name": "vulkansdk-windows-X64-1.4.363.1.exe"}]},
+            "1.4.370.0": {
+                "files": [
+                    {
+                        "name": "SDK",
+                        "file_name": "vulkansdk-windows-X64-1.4.370.0.exe",
+                        "size": 277555992,
+                        "sha": "abc123",
+                    }
+                ]
+            },
+        }
+    }
+    monkeypatch.setattr(toolchain.downloader, "fetch_json_fastest", lambda url, timeout=8.0: sample)
+    job = Job("toolchain", "test")
+    version, url, size, sha = toolchain._vulkan_sdk_release(job)
+    assert version == "1.4.370.0"
+    assert url == (
+        "https://sdk.lunarg.com/sdk/download/1.4.370.0/windows/vulkansdk-windows-X64-1.4.370.0.exe"
+    )
+    assert size == 277555992
+    assert sha == "abc123"
+
+    def offline(url, timeout=8.0):
+        raise toolchain.downloader.DownloadError("offline")
+
+    monkeypatch.setattr(toolchain.downloader, "fetch_json_fastest", offline)
+    version, url, size, sha = toolchain._vulkan_sdk_release(job)
+    assert (version, url, size, sha) == ("latest", toolchain.VULKAN_SDK_LATEST_URL, 0, "")
+    assert any("使用 latest 下载地址" in line for line in job.log)
+
+
+def test_install_windows_vulkan_downloads_verifies_and_runs_installer(monkeypatch):
+    payload = b"fake vulkan installer " * 100
+    digest = toolchain.hashlib.sha256(payload).hexdigest()
+
+    def fake_download(job, url, dest, label, expected_size=0, progress_range=None):
+        assert expected_size == len(payload)
+        assert progress_range is not None
+        dest.write_bytes(payload)
+
+    calls = []
+    monkeypatch.setattr(
+        toolchain,
+        "_vulkan_sdk_release",
+        lambda job: ("1.4.370.0", "https://x/vulkan.exe", len(payload), digest),
+    )
+    monkeypatch.setattr(toolchain, "_download_file", fake_download)
+    monkeypatch.setattr(
+        toolchain,
+        "_run_elevated",
+        lambda job, exe, args, label: calls.append((exe, args, label)),
+    )
+    job = Job("toolchain", "test")
+    job._progress_range = (0.1, 0.9)
+    toolchain._install_windows_vulkan(job, {"platform": "windows"}, {"id": "vulkan"})
+    assert calls
+    exe, args, label = calls[0]
+    assert label == "Vulkan SDK"
+    assert args == ["install", "--accept-licenses", "--default-answer", "--confirm-command"]
+    assert exe.endswith("vulkansdk-windows-X64-1.4.370.0.exe")
+    assert job.progress == pytest.approx(0.9)
+    assert any("SHA256 校验通过" in line for line in job.log)
+
+    # Corrupted installer is rejected by SHA256 verification.
+    bad_job = Job("toolchain", "test")
+    monkeypatch.setattr(
+        toolchain,
+        "_vulkan_sdk_release",
+        lambda job: ("1.4.370.1", "https://x/vulkan.exe", len(payload), "0" * 64),
+    )
+    monkeypatch.setattr(toolchain, "_download_file", fake_download)
+    with pytest.raises(toolchain.ToolchainError):
+        toolchain._install_windows_vulkan(bad_job, {"platform": "windows"}, {"id": "vulkan"})
+
+
+def test_run_elevated_accepts_winget_already_installed_code(monkeypatch):
+    monkeypatch.setattr(toolchain.os, "name", "nt")
+    monkeypatch.setattr(toolchain, "run_command", lambda job, cmd: 0x8A15002B)
+    job = Job("toolchain", "test")
+    toolchain._run_elevated(job, "winget.exe", ["install", "--id", "X"], "CUDA Toolkit")
+    assert any("已安装或没有可用更新" in line for line in job.log)
+
+
 def test_darwin_status_requires_xcode_clt():
     info = {
         "platform": "darwin",

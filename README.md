@@ -94,7 +94,7 @@ make run            # or: make install (to ~/.local) / make uninstall
 | CMake | Official portable zip from GitHub (no admin) | Official portable tarball from GitHub (no admin) | Official universal tarball from GitHub (no admin) |
 | C/C++ compiler | Visual Studio 2022 Build Tools (`VCTools` workload + Windows SDK, UAC) | `build-essential` / `base-devel` / `gcc gcc-c++ make` | Xcode Command Line Tools |
 | CUDA Toolkit | `winget` package `Nvidia.CUDA` (UAC) | NVIDIA CUDA repo on Ubuntu/Debian (fallback: distro `nvidia-cuda-toolkit`), `cuda` on Arch, repo on Fedora | — |
-| Vulkan SDK | `winget` package `KhronosGroup.VulkanSDK` (UAC) | `libvulkan-dev vulkan-tools shaderc/glslc` (apt), `vulkan-* shaderc` (pacman) | Manual (Metal is native) |
+| Vulkan SDK | LunarG official installer downloaded with progress + SHA256 verification, silent install (UAC ~280 MB) | `libvulkan-dev vulkan-tools shaderc/glslc` (apt), `vulkan-* shaderc` (pacman) | Manual (Metal is native) |
 | ROCm / HIP | Manual HIP SDK | Arch `rocm-hip-sdk`; other distros manual | — |
 
 Tools installed by the panel are placed in the standard system location or under the panel's data directory (`tools/`); downloads are cached in `cache/downloads/`. Windows PATH and known install locations are refreshed automatically, so tools installed with `winget install cmake` are picked up even if the panel was already running — or press *Re-detect* on the Environment page.
@@ -103,7 +103,7 @@ Tools installed by the panel are placed in the standard system location or under
 
 **Progress:** downloads stream with a live percentage in the task banner and log lines every 5% (or every 2 seconds) showing downloaded/total size, current speed and estimated time remaining. Indeterminate phases (for example winget installing the CUDA Toolkit) show an animated progress bar, elapsed time in the banner, and a heartbeat log line every 15 seconds so the app never looks frozen.
 
-Sizes are shown before installing. Expect roughly 60 MB for CMake, 50 MB for MinGit, 1–2 GB for the Vulkan SDK, 3–4 GB for CUDA and 4–8 GB for MSVC Build Tools. Installation requires an internet connection; cancelling the administrator prompt aborts safely.
+Sizes are shown before installing. Expect roughly 60 MB for CMake, 50 MB for MinGit, 280 MB for the Vulkan SDK, 3–4 GB for CUDA and 4–8 GB for MSVC Build Tools. Installation requires an internet connection; cancelling the administrator prompt aborts safely.
 
 ## Data locations
 
