@@ -61,24 +61,25 @@ LIGHT = {
 }
 
 _QSS = """
-QWidget {{ color: {text}; font-size: 13px; }}
+QWidget {{ color: {text}; }}
 QMainWindow, QDialog {{ background-color: {bg}; }}
 #mainRoot, #pageRoot, #scrollInner {{ background-color: {bg}; }}
 #headerBar {{ background-color: {bg}; border-bottom: 1px solid {border}; }}
-#pageTitle {{ font-size: 20px; font-weight: 700; }}
-#heading {{ font-size: 14px; font-weight: 700; }}
-#cardTitle {{ font-size: 16px; font-weight: 700; }}
+#headerTitle {{ font-size: 11pt; font-weight: 700; }}
+#pageTitle {{ font-size: 15pt; font-weight: 700; }}
+#heading {{ font-size: 11pt; font-weight: 700; }}
+#cardTitle {{ font-size: 12pt; font-weight: 700; }}
 #rowTitle {{ font-weight: 600; }}
 #dim {{ color: {dim}; }}
 #card {{ background-color: {card}; border: 1px solid {border}; border-radius: 10px; }}
 #codeBox {{ background-color: {code_bg}; border: 1px solid {border}; border-radius: 8px; }}
 QScrollArea {{ border: none; background: transparent; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
-QLabel[pill="neutral"] {{ background-color: {pill_neutral_bg}; color: {text}; border-radius: 9px; padding: 1px 9px; font-size: 11px; font-weight: 700; }}
-QLabel[pill="accent"] {{ background-color: {pill_accent_bg}; color: {accent}; border-radius: 9px; padding: 1px 9px; font-size: 11px; font-weight: 700; }}
-QLabel[pill="ok"] {{ background-color: {pill_ok_bg}; color: {success}; border-radius: 9px; padding: 1px 9px; font-size: 11px; font-weight: 700; }}
-QLabel[pill="warn"] {{ background-color: {pill_warn_bg}; color: {warn}; border-radius: 9px; padding: 1px 9px; font-size: 11px; font-weight: 700; }}
-QLabel[pill="err"] {{ background-color: {pill_err_bg}; color: {danger}; border-radius: 9px; padding: 1px 9px; font-size: 11px; font-weight: 700; }}
+QLabel[pill="neutral"] {{ background-color: {pill_neutral_bg}; color: {text}; border-radius: 10px; padding: 2px 9px; font-size: 8pt; font-weight: 700; }}
+QLabel[pill="accent"] {{ background-color: {pill_accent_bg}; color: {accent}; border-radius: 10px; padding: 2px 9px; font-size: 8pt; font-weight: 700; }}
+QLabel[pill="ok"] {{ background-color: {pill_ok_bg}; color: {success}; border-radius: 10px; padding: 2px 9px; font-size: 8pt; font-weight: 700; }}
+QLabel[pill="warn"] {{ background-color: {pill_warn_bg}; color: {warn}; border-radius: 10px; padding: 2px 9px; font-size: 8pt; font-weight: 700; }}
+QLabel[pill="err"] {{ background-color: {pill_err_bg}; color: {danger}; border-radius: 10px; padding: 2px 9px; font-size: 8pt; font-weight: 700; }}
 QLabel#warnText {{ color: {warn}; }}
 QLabel#errText {{ color: {danger}; }}
 QLabel#okText {{ color: {success}; }}
@@ -92,7 +93,7 @@ QPushButton[kind="primary"]:disabled {{ background-color: {track}; color: {dim};
 QPushButton[kind="danger"] {{ background-color: {danger}; color: #ffffff; border: 1px solid {danger}; font-weight: 600; }}
 QPushButton[kind="flat"] {{ background-color: transparent; border: none; padding: 5px 8px; }}
 QPushButton[kind="flat"]:hover {{ background-color: {hover_overlay}; }}
-QPushButton[kind="menu"] {{ background-color: transparent; border: none; padding: 4px 10px; font-size: 16px; font-weight: 700; }}
+QPushButton[kind="menu"] {{ background-color: transparent; border: none; padding: 4px 10px; font-size: 12pt; font-weight: 700; }}
 QPushButton[kind="menu"]:hover {{ background-color: {hover_overlay}; }}
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
   background-color: {input_bg}; border: 1px solid {border}; border-radius: 6px;
@@ -138,6 +139,35 @@ QFrame#vline {{ background-color: {border}; max-width: 1px; min-width: 1px; bord
 
 def build_qss(colors: dict) -> str:
     return _QSS.format(**colors)
+
+
+def apply_font(app, platform_key: str) -> None:
+    """Use an explicit CJK-capable UI font with point sizes.
+
+    Pixel font sizes in Qt stylesheets combined with a fallback CJK font can make label
+    heights smaller than the glyphs on Windows high-DPI displays (text clipped at the bottom).
+    Point sizes scale with the display DPI and explicit families keep metrics consistent.
+    """
+    from PySide6.QtGui import QFont, QFontDatabase
+
+    candidates = {
+        "windows": ["Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI"],
+        "darwin": ["PingFang SC", "Hiragino Sans GB", "Helvetica Neue"],
+        "linux": [
+            "Noto Sans CJK SC",
+            "Source Han Sans SC",
+            "WenQuanYi Micro Hei",
+            "Noto Sans",
+            "DejaVu Sans",
+        ],
+    }.get(platform_key, [])
+    available = set(QFontDatabase.families())
+    family = next((name for name in candidates if name in available), "")
+    font = QFont(app.font())
+    if family:
+        font.setFamily(family)
+    font.setPointSizeF(10.0)
+    app.setFont(font)
 
 
 def apply_palette(app, colors: dict) -> None:

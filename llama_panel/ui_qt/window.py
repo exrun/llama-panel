@@ -5,36 +5,40 @@ from __future__ import annotations
 import queue
 import time
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QCheckBox,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QProgressBar,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from ..services import config, detect, runtime
+from ..services import config, detect, runtime, toolchain
 from ..services import installs as installs_service
 from ..services import models as models_service
 from ..services import presets as presets_service
-from ..services.tasks import TaskCenter
+from ..services.tasks import Job, TaskCenter
 from . import dialogs, widgets
+from .environment import EnvironmentPage
 from .installs import InstallsPage
 from .models import ModelsPage
 from .presets import PresetsPage
 from .repos import ReposPage
 from .run import RunPage
 
-PAGE_ORDER = ["installs", "repos", "models", "presets", "run"]
+PAGE_ORDER = ["installs", "repos", "environment", "models", "presets", "run"]
 PAGE_TITLES = {
     "installs": "版本",
     "repos": "仓库",
+    "environment": "环境",
     "models": "模型",
     "presets": "预设",
     "run": "运行",
@@ -76,8 +80,7 @@ class MainWindow(QMainWindow):
         title_box = QVBoxLayout()
         title_box.setSpacing(0)
         title = QLabel("llama.cpp 面板")
-        title.setObjectName("rowTitle")
-        title.setStyleSheet("font-size: 15px;")
+        title.setObjectName("headerTitle")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.subtitle_label = widgets.dim(self._subtitle())
         self.subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -87,8 +90,10 @@ class MainWindow(QMainWindow):
         head_layout.addLayout(title_box)
         head_layout.addStretch(1)
         menu = QMenu(self)
-        action_redetect = menu.addAction("重新检测硬件")
-        action_redetect.triggered.connect(self._redetect)
+        action_env = menu.addAction("环境检查")
+        action_env.triggered.connect(lambda: self.show_page("environment"))
+        action_redetect = menu.addAction("重新检测硬件与工具链")
+        action_redetect.triggered.connect(self.redetect)
         action_config = menu.addAction("打开配置目录")
         action_config.triggered.connect(self._open_config)
         menu.addSeparator()
@@ -108,11 +113,11 @@ class MainWindow(QMainWindow):
         self.sidebar.setObjectName("sidebar")
         self.sidebar.setFixedWidth(200)
         self.stack = QStackedWidget()
-        for index, key in enumerate(PAGE_ORDER):
-            item = self.sidebar.addItem(PAGE_TITLES[key])
-            del item
-            item_widget = self.sidebar.item(index)
-            item_widget.setSizeHint(item_widget.sizeHint())
+        item_height = max(36, self.sidebar.fontMetrics().height() + 20)
+        for key in PAGE_ORDER:
+            self.sidebar.addItem(PAGE_TITLES[key])
+            item = self.sidebar.item(self.sidebar.count() - 1)
+            item.setSizeHint(QSize(180, item_height))
         body_layout.addWidget(self.sidebar)
         self.vline = QWidget()
         self.vline.setObjectName("vline")
@@ -125,6 +130,7 @@ class MainWindow(QMainWindow):
         factories = {
             "installs": InstallsPage,
             "repos": ReposPage,
+            "environment": EnvironmentPage,
             "models": ModelsPage,
             "presets": PresetsPage,
             "run": RunPage,
@@ -228,10 +234,75 @@ class MainWindow(QMainWindow):
             page.refresh()
 
     # -- menu actions -------------------------------------------------------
-    def _redetect(self) -> None:
+    def redetect(self) -> None:
         self.info = detect.detect(force=True)
         self.subtitle_label.setText(self._subtitle())
+        self.refresh_pages()
         self.toast("已重新检测：" + self._subtitle())
+
+    def _redetect(self) -> None:
+        self.redetect()
+
+    def refresh_toolchain_info(self) -> dict:
+        """Cheap re-probe of tools/CUDA/Vulkan (picks up tools installed outside the panel)."""
+        self.info = detect.refresh_tools(self.info)
+        self.subtitle_label.setText(self._subtitle())
+        return self.info
+
+    def environment_check_on_startup(self) -> None:
+        entries = toolchain.status(self.info)
+        missing_base = [entry for entry in entries if entry["required"] and not entry["ok"]]
+        optional_missing = [
+            entry for entry in entries if not entry["required"] and entry["applicable"] and not entry["ok"]
+        ]
+        if not missing_base:
+            if not optional_missing:
+                return
+            if self.cfg.settings.get("env_check_optional_prompt") is False:
+                return
+        lines: list[str] = []
+        if missing_base:
+            lines.append("缺少以下基础编译工具：")
+            lines.extend(f"• {entry['label']}" for entry in missing_base)
+        if optional_missing:
+            if lines:
+                lines.append("")
+            lines.append("检测到 GPU，但以下 GPU 后端工具尚未安装（可选）：")
+            lines.extend(f"• {entry['label']}" for entry in optional_missing)
+        lines.append("")
+        lines.append("可以在「环境」页查看详情并一键自动安装，安装完成后即可编译 llama.cpp。")
+        box = QMessageBox(self)
+        box.setWindowTitle("环境检查")
+        box.setText("检测到编译环境不完整" if missing_base else "检测到 GPU 后端工具尚未安装")
+        box.setInformativeText("\n".join(lines))
+        box.setIcon(QMessageBox.Icon.Warning)
+        silent_check = None
+        if not missing_base:
+            silent_check = QCheckBox("以后启动时不再提示（仍可在「环境」页查看）")
+            box.setCheckBox(silent_check)
+        open_button = box.addButton("打开环境页", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if silent_check is not None and silent_check.isChecked():
+            self.cfg.settings["env_check_optional_prompt"] = False
+            self.cfg.save()
+        if box.clickedButton() is open_button:
+            self.show_page("environment")
+
+    def install_tools(self, component_ids: list[str]) -> Job:
+        entries = {entry["id"]: entry for entry in toolchain.status(self.info)}
+        labels = [entries.get(component_id, {}).get("label", component_id) for component_id in component_ids]
+        job = Job("toolchain", "安装 · " + "、".join(labels))
+
+        def work(j: Job) -> None:
+            info = detect.detect(force=True)
+            info = toolchain.install_and_verify(j, component_ids, info)
+            j.result["info"] = info
+            j.result["installed_labels"] = labels
+
+        self.tasks.submit(job, work)
+        self.toast("已加入安装队列")
+        return job
 
     def _open_config(self) -> None:
         path = config.config_dir()
@@ -287,8 +358,20 @@ class MainWindow(QMainWindow):
             self._handle_job_finished(finished)
 
     def _handle_job_finished(self, job) -> None:
+        info = job.result.get("info")
+        if isinstance(info, dict):
+            self.info = info
+            self.subtitle_label.setText(self._subtitle())
+        elif job.status == "failed" and job.kind == "toolchain":
+            self.info = detect.refresh_tools(self.info)
+            self.subtitle_label.setText(self._subtitle())
         if job.status == "ok":
-            if job.kind in ("build", "import") and job.result.get("install_id"):
+            if job.kind == "toolchain":
+                labels = "、".join(job.result.get("installed_labels") or [])
+                self.toast(f"工具链已就绪：{labels}" if labels else "工具链安装完成")
+            elif job.kind == "clone":
+                self.toast("官方 llama.cpp 仓库已下载")
+            elif job.kind in ("build", "import") and job.result.get("install_id"):
                 install = self.cfg.get("installs", job.result["install_id"])
                 prefix = "编译完成" if job.kind == "build" else "已导入"
                 self.toast(f"{prefix}：{install['name'] if install else job.title}")

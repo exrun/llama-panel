@@ -40,10 +40,13 @@ def test_default_generator_prefers_visual_studio_on_windows():
         "tools": {
             "ninja": {"path": "C:/ninja.exe", "version": ""},
             "vswhere": {"path": "C:/vswhere.exe", "version": ""},
+            "cl": {"path": "", "version": ""},
         },
     }
     assert builder._default_generator(info) == "Visual Studio 17 2022"
     info["tools"]["vswhere"]["path"] = ""
+    assert builder._default_generator(info) == "Visual Studio 17 2022"
+    info["tools"]["cl"]["path"] = "C:/cl.exe"
     assert builder._default_generator(info) == "Ninja"
 
 
@@ -67,7 +70,43 @@ def test_backend_supported_by_os():
     assert builder.backend_supported("vulkan", {"platform": "windows"})
 
 
-def test_preflight_warns_missing_vs_on_windows(tmp_path):
+def test_default_profiles_offer_cuda_for_nvidia_gpu_without_nvcc():
+    info = {
+        "platform": "windows",
+        "cpu": {"threads": 8},
+        "gpus": [{"vendor": "nvidia", "name": "RTX 4060", "arch": "89"}],
+        "rocm": {"installed": False},
+        "cuda": {"installed": False, "arch": "89"},
+        "vulkan": {"available": False},
+        "tools": {"vswhere": {"path": "C:/vswhere.exe"}},
+    }
+    repo = {"id": "rp1", "path": "C:/llama.cpp"}
+    profiles = builder.default_profiles(repo, info)
+    backends = [profile["backend"] for profile in profiles]
+    assert "cuda" in backends
+    assert "cpu" in backends
+    cuda = next(profile for profile in profiles if profile["backend"] == "cuda")
+    assert cuda["arch"] == "89"
+
+
+def test_default_profiles_offer_vulkan_for_non_nvidia_gpu():
+    info = {
+        "platform": "linux",
+        "cpu": {"threads": 8},
+        "gpus": [{"vendor": "amd", "name": "RX 7800", "arch": ""}],
+        "rocm": {"installed": False},
+        "cuda": {"installed": False, "arch": ""},
+        "vulkan": {"available": False},
+        "tools": {},
+    }
+    repo = {"id": "rp1", "path": "/home/user/llama.cpp"}
+    backends = [profile["backend"] for profile in builder.default_profiles(repo, info)]
+    assert "vulkan" in backends
+    assert "cuda" not in backends
+    assert "cpu" in backends
+
+
+def test_preflight_reports_missing_msvc_on_windows(tmp_path):
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
     profile = {
@@ -81,6 +120,7 @@ def test_preflight_warns_missing_vs_on_windows(tmp_path):
             "cmake": {"path": "cmake.exe", "version": ""},
             "git": {"path": "git.exe", "version": ""},
             "vswhere": {"path": "", "version": ""},
+            "msvc": {"path": "", "version": "", "install_path": ""},
             "ninja": {"path": "", "version": ""},
             "cl": {"path": "", "version": ""},
         },
@@ -90,4 +130,4 @@ def test_preflight_warns_missing_vs_on_windows(tmp_path):
         "vulkan": {"available": False},
     }
     items = builder.preflight(profile, {"path": str(repo_dir)}, info)
-    assert any(item["level"] == "warn" and "Visual Studio" in item["text"] for item in items)
+    assert any(item["level"] == "error" and "MSVC" in item["text"] for item in items)

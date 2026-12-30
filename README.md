@@ -11,16 +11,17 @@ A cross-platform desktop panel (Qt 6 / PySide6) for managing **llama.cpp** on Li
 
 ## Features
 
-- **Repositories** — register existing llama.cpp git clones; fetch and see ahead / behind / diverged status plus uncommitted changes; fast-forward, switch to a tag/commit and pin it, or roll back.
-- **Builds** — hardware-aware build profiles (ROCm/HIP, Vulkan, CUDA, CPU; Metal on macOS), one-click *Build & Install*, streaming logs with cancel, failure hints for common toolchain problems. On Windows it uses the Visual Studio generator, `--config Release` and the detected CUDA architecture automatically.
+- **Environment check** — on startup and on the **Environment** page the panel checks Git, CMake, the C/C++ compiler and GPU toolchains. Missing tools show a download size and an *Install* button; one click downloads and installs them (no shell commands needed).
+- **Repositories** — click *Download official repo* to shallow-clone the latest [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) to `~/llama.cpp` automatically, or register existing clones; fetch and see ahead / behind / diverged status plus uncommitted changes; fast-forward, switch to a tag/commit and pin it, or roll back.
+- **Builds** — hardware-aware build profiles (ROCm/HIP, Vulkan, CUDA, CPU; Metal on macOS), one-click *Build & Install*, streaming logs with cancel, failure hints for common toolchain problems. If a required tool (Git, CMake, MSVC Build Tools, CUDA Toolkit, Vulkan SDK, …) is missing, the panel asks to install it and continues the build automatically after installation. On Windows it uses the Visual Studio generator, `--config Release` and the detected CUDA architecture automatically.
 - **Versions** — every build is installed into its own directory (`bin/` + shared libraries) and registered as a runnable version; you can also import an existing binary directory (e.g. a downloaded Vulkan release).
 - **Models** — add any number of model directories (LM Studio, Hugging Face cache or plain folders); scans `.gguf` files, reads GGUF metadata and tensor tables (quantization, architecture, context, layers, shards, mmproj, MTP heads, DFlash drafts) and estimates VRAM/RAM usage for a preset.
 - **Presets** — version + model + run parameters saved together with a live command preview. Speculative decoding support (MTP / DFlash) is detected per model and only the applicable parameters are shown.
 - **Run** — start/stop `llama-server` inside the panel, stream logs, wait for `/health`, open the bundled Web UI, restart the last preset after it stops.
 
-| Repositories | Models | Run |
+| Repositories | Environment | Run |
 |---|---|---|
-| ![Repositories page](docs/screenshots/repos.png) | ![Models page](docs/screenshots/models.png) | ![Run page](docs/screenshots/run.png) |
+| ![Repositories page](docs/screenshots/repos.png) | ![Environment page](docs/screenshots/environment.png) | ![Run page](docs/screenshots/run.png) |
 
 ## Platform support
 
@@ -30,7 +31,7 @@ A cross-platform desktop panel (Qt 6 / PySide6) for managing **llama.cpp** on Li
 | Windows 10/11 x64 | **Supported** — portable `.zip` and Inno Setup installer (self-contained, no Python needed) |
 | macOS (Intel / Apple Silicon) | Not packaged yet — uses the same Qt UI; the service layer already has a `darwin` adapter and Metal build profile |
 
-Prebuilt bundles ship Python and Qt; nothing needs to be installed. Optional tools are only needed when building llama.cpp from source: `git`, `cmake`, a C/C++ compiler (MSVC Build Tools on Windows), plus the backend SDK — `glslc` + Vulkan SDK/headers for Vulkan, ROCm for HIP, CUDA Toolkit for CUDA.
+Prebuilt bundles ship Python and Qt; nothing needs to be installed. Tools for building llama.cpp from source (`git`, `cmake`, a C/C++ compiler, CUDA Toolkit, Vulkan SDK, Xcode Command Line Tools, …) can be downloaded and installed from inside the panel on the **Environment** page or when a build reports them missing. Administrator rights are requested through the system dialog when needed (UAC on Windows, polkit/`pkexec` or `sudo` on Linux, the Xcode install prompt on macOS).
 
 Building/running from source needs Python ≥ 3.10 and `PySide6-Essentials` (`pip install PySide6-Essentials`).
 
@@ -78,11 +79,27 @@ make run            # or: make install (to ~/.local) / make uninstall
 
 ## Usage
 
-1. **Repositories** → *Add repository* → pick your `llama.cpp` clone. Build profiles for the detected backends are created automatically.
-2. Click *Build & Install* on a profile. The result appears on the **Versions** page as an independent, runnable version.
-3. **Models** → *Add source* → pick a directory containing `.gguf` files; the panel scans it (model metadata, shards, mmproj, paired DFlash / MTP draft files).
-4. **Presets** → *New preset* → choose version, model and parameters. The speculative-decoding section adapts to the selected model.
-5. **Run** → *Start*. The panel waits for `llama-server`'s `/health` check, then offers *Open Web UI*. After stopping, use *Restart* to start the same preset again.
+1. **Repositories** → *Download official repo* → confirm: the latest `llama.cpp` is cloned to `~/llama.cpp` and added with build profiles for the detected backends. If Git is missing the panel offers to install it first. You can still use *Add repository* for an existing clone.
+2. **Build & Install** on a profile. If Git / CMake / MSVC Build Tools / CUDA Toolkit / Vulkan SDK are missing, the panel lists them with download sizes and asks for confirmation, installs them automatically, then continues the build. The result appears on the **Versions** page as an independent, runnable version.
+3. **Environment** — at any time, inspect hardware and every toolchain component (Git, CMake, compiler, CUDA, Vulkan, ROCm), click *Install* for a single missing tool or *Install all missing tools*, and *Re-detect* after installing something outside the panel. On startup the panel checks the environment: missing basic tools always open a prompt, and missing GPU backend tools for detected GPUs are reported with an option to stop prompting.
+4. **Models** → *Add source* → pick a directory containing `.gguf` files; the panel scans it (model metadata, shards, mmproj, paired DFlash / MTP draft files).
+5. **Presets** → *New preset* → choose version, model and parameters. The speculative-decoding section adapts to the selected model.
+6. **Run** → *Start*. The panel waits for `llama-server`'s `/health` check, then offers *Open Web UI*. After stopping, use *Restart* to start the same preset again.
+
+### Automatic toolchain installation
+
+| Tool | Windows | Linux | macOS |
+|---|---|---|---|
+| Git | Portable MinGit downloaded into the panel data dir (no admin) | `apt-get` / `dnf` / `pacman` / `zypper` | Xcode Command Line Tools |
+| CMake | Official portable zip from GitHub (no admin) | Official portable tarball from GitHub (no admin) | Official universal tarball from GitHub (no admin) |
+| C/C++ compiler | Visual Studio 2022 Build Tools (`VCTools` workload + Windows SDK, UAC) | `build-essential` / `base-devel` / `gcc gcc-c++ make` | Xcode Command Line Tools |
+| CUDA Toolkit | `winget` package `Nvidia.CUDA` (UAC) | NVIDIA CUDA repo on Ubuntu/Debian (fallback: distro `nvidia-cuda-toolkit`), `cuda` on Arch, repo on Fedora | — |
+| Vulkan SDK | `winget` package `KhronosGroup.VulkanSDK` (UAC) | `libvulkan-dev vulkan-tools shaderc/glslc` (apt), `vulkan-* shaderc` (pacman) | Manual (Metal is native) |
+| ROCm / HIP | Manual HIP SDK | Arch `rocm-hip-sdk`; other distros manual | — |
+
+Tools installed by the panel are placed in the standard system location or under the panel's data directory (`tools/`); downloads are cached in `cache/downloads/`. Windows PATH and known install locations are refreshed automatically, so tools installed with `winget install cmake` are picked up even if the panel was already running — or press *Re-detect* on the Environment page.
+
+Sizes are shown before installing. Expect roughly 60 MB for CMake, 50 MB for MinGit, 1–2 GB for the Vulkan SDK, 3–4 GB for CUDA and 4–8 GB for MSVC Build Tools. Installation requires an internet connection; cancelling the administrator prompt aborts safely.
 
 ## Data locations
 
@@ -165,7 +182,7 @@ Architecture notes: [docs/architecture.md](docs/architecture.md). Contributions:
 ## Roadmap
 
 - **v0.1** — Linux GTK release (still available under the `v0.1.0` tag).
-- **v0.2** (current) — Qt 6 (PySide6) UI for all platforms, Windows portable zip + Inno Setup installer, Windows-ready service layer (no console windows, Job Objects, UTF-8 pipes, MSVC/CUDA build support), offscreen UI tests in CI.
+- **v0.2** (current) — Qt 6 (PySide6) UI for all platforms, Windows portable zip + Inno Setup installer, Windows-ready service layer (no console windows, Job Objects, UTF-8 pipes, MSVC/CUDA build support), environment check + automatic toolchain installation on Windows/Linux/macOS, one-click official llama.cpp download, offscreen UI tests in CI.
 - Next — macOS packaging (same Qt UI), UI internationalization (English/Chinese), signed releases, more build options.
 
 ## License

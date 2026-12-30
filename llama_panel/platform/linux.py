@@ -151,10 +151,19 @@ class LinuxPlatform(PosixPlatform):
         info["kfd"] = Path("/dev/kfd").exists()
         return info
 
+    def tools(self) -> dict:
+        self._prepend_env_path([self.managed_tools_dir() / "cmake" / "bin"])
+        return super().tools()
+
     def vulkan(self) -> dict:
         icds = sorted(glob.glob("/usr/share/vulkan/icd.d/*.json"))
         loader = glob.glob("/usr/lib/x86_64-linux-gnu/libvulkan.so*") + glob.glob("/usr/lib/libvulkan.so*")
         glslc = shutil.which("glslc") or ""
+        if not glslc:
+            for candidate in ("/usr/bin/glslc", "/usr/local/bin/glslc"):
+                if Path(candidate).is_file():
+                    glslc = candidate
+                    break
         headers = Path("/usr/include/vulkan/vulkan.h").exists()
         return {
             "available": bool(icds and loader and glslc and headers),

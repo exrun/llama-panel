@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import os
 import platform as _pyplatform
 import shutil
@@ -100,6 +101,26 @@ class Platform:
 
     def lib_env_var(self) -> str:
         return "LD_LIBRARY_PATH"
+
+    def managed_tools_dir(self) -> Path:
+        """Tools downloaded and managed by the panel itself (no admin rights needed)."""
+        return self.data_dir() / "tools"
+
+    def _prepend_env_path(self, dirs) -> None:
+        """Prepend existing directories to the current process PATH so child processes find them."""
+        current = os.environ.get("PATH", "")
+        existing = {os.path.normcase(part) for part in current.split(os.pathsep) if part}
+        new_parts: list[str] = []
+        for directory in dirs:
+            if not directory:
+                continue
+            text = str(directory)
+            key = os.path.normcase(text)
+            if Path(text).is_dir() and key not in existing:
+                existing.add(key)
+                new_parts.append(text)
+        if new_parts:
+            os.environ["PATH"] = os.pathsep.join(new_parts + ([current] if current else []))
 
     def prepend_lib_path(self, env: dict, bindir: Path) -> None:
         """Make the libraries shipped next to llama-server discoverable."""
@@ -262,13 +283,31 @@ class Platform:
         )
         return info
 
-    def cuda(self) -> dict:
+    def find_nvcc(self) -> str:
+        """Locate nvcc even when the GUI process PATH lacks /usr/local/cuda/bin."""
         nvcc = shutil.which("nvcc") or ""
+        if nvcc:
+            return nvcc
+        candidates: list[str] = []
+        for env_name in ("CUDA_HOME", "CUDA_PATH"):
+            root = os.environ.get(env_name)
+            if root:
+                candidates.append(str(Path(root) / "bin" / "nvcc"))
+        candidates.append("/usr/local/cuda/bin/nvcc")
+        candidates.extend(sorted(glob.glob("/usr/local/cuda-*/bin/nvcc"), reverse=True))
+        for candidate in candidates:
+            if Path(candidate).is_file():
+                return candidate
+        return ""
+
+    def cuda(self) -> dict:
+        nvcc = self.find_nvcc()
         version = ""
         arch = ""
         if nvcc:
             import re
 
+            self._prepend_env_path([Path(nvcc).parent])
             _rc, out = run([nvcc, "--version"], 10)
             match = re.search(r"release (\d+\.\d+)", out)
             if match:
@@ -288,12 +327,15 @@ class Platform:
             "glslc": "",
         }
 
-    def tools(self) -> dict:
-        names = [
+    def tool_names(self) -> list[str]:
+        return [
             "cmake",
             "ninja",
             "git",
             "ccache",
+            "make",
+            "cc",
+            "c++",
             "gcc",
             "g++",
             "clang",
@@ -302,8 +344,10 @@ class Platform:
             "python3",
             "pkg-config",
         ]
+
+    def tools(self) -> dict:
         tools = {}
-        for name in names:
+        for name in self.tool_names():
             path = shutil.which(name) or ""
             version = ""
             if path and name != "cl":

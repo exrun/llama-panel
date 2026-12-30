@@ -8,9 +8,47 @@ from pathlib import Path
 
 from ..platform import current as current_platform
 
+OFFICIAL_REPO_URL = "https://github.com/ggml-org/llama.cpp.git"
+
 
 def _env() -> dict:
     return current_platform().git_env()
+
+
+def git_env() -> dict:
+    """Environment for streaming git commands (disables credential prompts)."""
+    return _env()
+
+
+def default_clone_path(home: Path | None = None) -> Path:
+    """Pick ~/llama.cpp, or the next free suffix if that directory is already in use."""
+    base = Path(home) if home is not None else Path.home()
+    candidate = base / "llama.cpp"
+    if not candidate.exists():
+        return candidate
+    if candidate.is_dir():
+        try:
+            next(candidate.iterdir())
+        except StopIteration:
+            return candidate
+    for index in range(2, 100):
+        other = base / f"llama.cpp-{index}"
+        if not other.exists():
+            return other
+    return base / "llama.cpp-new"
+
+
+def clone_command(url: str, dest: str | Path, depth: int | None = 1) -> list[str]:
+    cmd = ["git", "clone"]
+    if depth is not None and depth > 0:
+        cmd += ["--depth", str(depth)]
+    cmd += ["--progress", url, str(dest)]
+    return cmd
+
+
+def is_shallow(path: Path | str) -> bool:
+    rc, out = run(path, ["rev-parse", "--is-shallow-repository"])
+    return rc == 0 and out.strip() == "true"
 
 
 def run(path: Path | str, args: list[str], timeout: float = 60) -> tuple[int, str]:
@@ -103,9 +141,13 @@ def state(path: str, remote: str, branch: str, with_dirty: bool = True) -> dict:
 
 
 def fetch(path: str, remote: str, branch: str, timeout: float = 180) -> tuple[bool, str]:
-    # 带上 --tags，这样「切换版本」能看到最新 tag；不传 --porcelain（git 2.34 及更早不支持）。
-    # llama.cpp 有近万个 tag，实测拉取约 2 秒，可接受。
-    args = ["fetch", "--tags", remote, branch]
+    if is_shallow(path):
+        # 浅克隆只更新当前分支，避免为了拉取所有历史 tag 把仓库变成完整克隆。
+        args = ["fetch", "--depth", "1", remote, branch]
+    else:
+        # 带上 --tags，这样「切换版本」能看到最新 tag；不传 --porcelain（git 2.34 及更早不支持）。
+        # llama.cpp 有近万个 tag，实测拉取约 2 秒，可接受。
+        args = ["fetch", "--tags", remote, branch]
     rc, out = run(path, args, timeout)
     return rc == 0, out
 
@@ -118,7 +160,19 @@ def fast_forward(path: str, remote: str, branch: str) -> tuple[bool, str]:
 
 def checkout(path: str, ref: str) -> tuple[bool, str]:
     rc, out = run(path, ["checkout", ref], 120)
-    return rc == 0, out
+    if rc == 0:
+        return True, out
+    # Shallow clones do not contain old tags/commits. Fetch just that ref on demand.
+    for args in (
+        ["fetch", "--depth", "1", "origin", ref],
+        ["fetch", "--depth", "1", "origin", "tag", ref],
+    ):
+        fetch_rc, fetch_out = run(path, args, 300)
+        if fetch_rc == 0:
+            rc, out = run(path, ["checkout", "FETCH_HEAD"], 120)
+            if rc == 0:
+                return True, (out + "\n" + fetch_out).strip()
+    return False, out
 
 
 def reset_hard(path: str, commit: str) -> tuple[bool, str]:

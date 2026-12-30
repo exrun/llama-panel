@@ -146,7 +146,11 @@ def empty_state(title: str, description: str, button: QPushButton | None = None)
     layout.addWidget(title_label)
     desc = dim(description, wrap=True)
     desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    desc.setMaximumWidth(520)
+    desc.setFixedWidth(500)
+    # QLabel word-wrap height is unreliable inside centered layouts; reserve the wrapped height.
+    metrics = desc.fontMetrics()
+    wrapped = metrics.boundingRect(QRect(0, 0, 500, 2000), int(Qt.TextFlag.TextWordWrap), description)
+    desc.setFixedHeight(wrapped.height() + 6)
     layout.addWidget(desc, 0, Qt.AlignmentFlag.AlignHCenter)
     if button is not None:
         layout.addWidget(button, 0, Qt.AlignmentFlag.AlignHCenter)
@@ -317,5 +321,7 @@ class TwoLineItem(QWidget):
         rect = metrics.boundingRect(
             QRect(0, 0, 224, 400), int(Qt.TextFlag.TextWordWrap), self.subtitle_label.text()
         )
-        height = 14 + self.title_label.sizeHint().height() + 2 + max(16, rect.height())
+        title_height = self.title_label.sizeHint().height()
+        subtitle_height = max(metrics.height(), rect.height())
+        height = 12 + title_height + 2 + subtitle_height
         return QSize(230, height)

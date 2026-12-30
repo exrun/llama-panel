@@ -22,13 +22,14 @@ llama_panel/
 │   ├── estimate.py         VRAM/RAM estimator for a preset
 │   ├── presets.py          arg specs → argv, spec-decoding capabilities, compat rules
 │   ├── runtime.py          llama-server process, log streaming, /health, stop
+│   ├── toolchain.py        environment checks + cross-platform toolchain installation
 │   └── tasks.py            single-worker job queue with streaming logs + cancel
 ├── ui_qt/                  Qt 6 (PySide6) interface
-│   ├── theme.py            light/dark palettes, stylesheet, Qt palette setup
+│   ├── theme.py            light/dark palettes, point-size font setup, stylesheet, palette
 │   ├── widgets.py          reusable widgets (cards, pills, rows, list items)
 │   ├── dialogs.py          confirm/alert, folder picker, ref chooser, profile editor, details
 │   ├── window.py           main window, sidebar, task banner, toasts, timers, server lifecycle
-│   ├── repos.py installs.py models.py presets.py run.py
+│   ├── repos.py installs.py environment.py models.py presets.py run.py
 │   └── ...                 one module per page
 ├── assets/                 application icon
 └── data/
@@ -44,7 +45,8 @@ llama_panel/
 
 The Qt UI never blocks on background work and never touches widgets from worker threads:
 
-- **Jobs** (`services/tasks.py`): a single-worker `TaskCenter` runs git/import/build/scan jobs. Workers only mutate the config / service state and append to `job.log`. `MainWindow` polls with a 150 ms timer: it updates the progress banner, shows a toast when a job finishes and refreshes the pages.
+- **Jobs** (`services/tasks.py`): a single-worker `TaskCenter` runs git/import/build/scan/toolchain/clone jobs. Workers only mutate the config / service state and append to `job.log`; refreshed detection info is passed back through `job.result["info"]`. `MainWindow` polls with a 150 ms timer: it updates the progress banner, shows a toast when a job finishes, applies refreshed info and refreshes the pages.
+- **Fonts** (`ui_qt/theme.py`): `apply_font()` picks an explicit CJK-capable UI font per OS and sets a point size; all stylesheet font sizes are in `pt` so label metrics match rendered glyphs on Windows high-DPI displays (avoids clipped text).
 - **Server** (`services/runtime.py`): `Server` callbacks (`on_line`, `on_state`) fire on background threads and simply push tuples into a `queue.Queue`. The same timer drains it on the main thread: log lines go to the run page, state transitions refresh the status card and raise toasts.
 - **Toasts and dialogs** run on the main thread; destructive actions always ask for confirmation (and config-saving known-issue combos ask again before starting).
 
@@ -58,7 +60,7 @@ Everything lives in one user config file (`config.json`, schema versioned):
 - **model_sources** — directories to scan for `.gguf` files.
 - **presets** — `install_id`, `model`, `mmproj`, `mode` (server/cli), `params` (flat map driven by `arg_specs.json`), `extra_args`.
 
-Derived data (safe to delete) lives under the cache dir: `models.json` (per-file metadata/tensor cache), `index.json` (scanned model list, versioned) and `flags/` (`--help` flag cache per install).
+Derived data (safe to delete) lives under the cache dir: `models.json` (per-file metadata/tensor cache), `index.json` (scanned model list, versioned), `flags/` (`--help` flag cache per install) and `downloads/` (cached toolchain archives). Panel-installed portable tools live under the data dir in `tools/` (`cmake/`, `git/`).
 
 ## Platform adapter
 
@@ -71,9 +73,23 @@ Derived data (safe to delete) lives under the cache dir: `models.json` (per-file
 | Processes | `popen_kwargs()` (POSIX: new session; Windows: `CREATE_NO_WINDOW \| CREATE_NEW_PROCESS_GROUP`), `run_kwargs()` (`CREATE_NO_WINDOW` for probes), `adopt_process()` (Windows Job Object with `KILL_ON_JOB_CLOSE`, so `llama-server` dies with the panel), `signal_process(proc, "int"\|"term"\|"kill")` (process-group signals on POSIX; `CTRL_BREAK` / `terminate` / `taskkill /T /F` on Windows) |
 | GLib signals | `register_signals(glib, callback)` (POSIX only; no-op on Windows) |
 | Hardware | `cpu()`, `memory_total_mib()`, `gpu_total_mib()`, `gpus()`, `rocm()`, `cuda()`, `vulkan()`, `tools()` |
+| Tools | `managed_tools_dir()` (`data_dir()/tools`, used for panel-downloaded CMake/MinGit), `_prepend_env_path()` for putting newly found tool directories on `PATH` |
 | Git | `git_env()` (disables prompts, sets `LC_ALL=C`) |
 
-Hardware probes use native tools per OS: Linux reads `/proc`, `/sys/class/drm`, `rocminfo`, `lspci`, Vulkan ICDs; Windows uses PowerShell CIM queries, `ctypes` (`GlobalMemoryStatusEx`), `nvidia-smi`, `vulkan-1.dll`, `vswhere.exe`; macOS uses `sysctl`, `system_profiler`. Every probe returns the same dict shape so `services/` never branches on the OS.
+Hardware probes use native tools per OS: Linux reads `/proc`, `/sys/class/drm`, `rocminfo`, `lspci`, Vulkan ICDs; Windows uses PowerShell CIM queries, `ctypes` (`GlobalMemoryStatusEx`), `nvidia-smi`, `vulkan-1.dll`, `vswhere.exe`, and refreshes `PATH` from the registry plus standard install locations so tools installed with `winget` are found without restarting; macOS uses `sysctl`, `system_profiler`, `xcode-select` and avoids invoking `/usr/bin` shims when Command Line Tools are missing. Every probe returns the same dict shape so `services/` never branches on the OS.
+
+## Environment check and toolchain installation (`services/toolchain.py`)
+
+`status(info)` turns the detected state into component entries (`git`, `cmake`, `compiler`, `cuda`, `vulkan`, `rocm`) with `ok`, `applicable`, `required`, `installable`, download size, admin requirement and detail text. `missing_for_profile(profile, info)` selects the required base tools plus the toolchain of the profile's backend.
+
+- On the **Environment** page each missing entry has an *Install* button; *Install all missing tools* queues all missing base tools. On startup `MainWindow.environment_check_on_startup()` opens a dialog pointing to this page when base tools are missing.
+- Clicking *Build & Install* on a repository refreshes tool state (Windows registry/PATH + known locations), calls `missing_for_profile()` and, if anything is missing, shows a confirmation with sizes; the same build job then runs `install_and_verify()` (install → fresh `detect(force=True)` → verify all requested components) and continues into `builder.build()` with the refreshed info.
+- Installation mechanisms: portable CMake from GitHub releases on all platforms; portable MinGit on Windows; Visual Studio 2022 Build Tools bootstrapper (UAC, `VCTools` workload + Windows SDK); CUDA via `winget` (`Nvidia.CUDA`) on Windows, NVIDIA repo / distro package on Linux; Vulkan SDK via `winget` (`KhronosGroup.VulkanSDK`) on Windows, distro packages on Linux; Linux package managers (`apt-get`/`dnf`/`pacman`/`zypper`) through `pkexec` or passwordless `sudo` (or directly when root); Xcode Command Line Tools (`xcode-select --install`, waiting for the GUI install to finish) on macOS. Downloads stream progress into the job log and are cached under `cache/downloads/`.
+- Manual-only cases (e.g. ROCm on non-Arch Linux, Vulkan SDK on macOS) keep a manual hint/link and are reported before queuing a build instead of failing silently.
+
+## Official repository download
+
+`ReposPage._download_official()` asks for confirmation, targets `gitrepo.default_clone_path()` (`~/llama.cpp`, or the next free `llama.cpp-N`), and runs a background `clone` job (`git clone --depth 1 --progress https://github.com/ggml-org/llama.cpp.git`). Git is installed first if missing. On completion the repository is validated, registered with a snapshot of its sync state and default build profiles, then refreshed via the normal job-finished path. Shallow repositories fetch with `--depth 1` and checkout of an old tag/commit falls back to fetching that ref on demand.
 
 All piped subprocesses read output as UTF-8 (`errors="replace"`) — on Chinese Windows the default locale encoding (cp936) would otherwise corrupt paths or crash on model logs.
 
@@ -120,6 +136,7 @@ Jobs run one at a time via `tasks.TaskCenter`; cancellation sends `"term"` to th
 - a fake HTTP server script covers the runtime state machine (ready / failure / stop);
 - fake `rocminfo`/`hipconfig` output covers the Linux platform probe;
 - fake `llama-cli`/`llama-server` shell scripts cover install probing (skipped on Windows);
-- `tests/test_ui_qt.py` drives the real Qt main window with `QT_QPA_PLATFORM=offscreen`: renders every page, checks the speculative-decoding/preview logic and runs start → stop → restart against the fake server.
+- `tests/test_ui_qt.py` drives the real Qt main window with `QT_QPA_PLATFORM=offscreen`: renders every page, checks the speculative-decoding/preview logic, build missing-tool confirmation/install-then-build flow, download-official button placement and runs start → stop → restart against the fake server;
+- `tests/test_toolchain.py` covers component status for Linux/Windows/macOS, installability/package selection, archive extraction, portable CMake installation and `install_and_verify()`.
 
 `python3 -m llama_panel --selftest --out <dir>` renders all pages to PNG headlessly (used locally and by the Windows build script) and is also handy for manual UI checks.

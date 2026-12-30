@@ -72,6 +72,52 @@ def test_prepend_lib_path_uses_platform_var(tmp_path):
     assert env["LD_LIBRARY_PATH"] == f"{tmp_path / 'other'}{os.pathsep}{tmp_path / 'bin'}"
 
 
+def test_windows_refresh_path_includes_managed_tools_and_registry_dirs(clean_dir_env, tmp_path, monkeypatch):
+    _set_home(monkeypatch, tmp_path)
+    clean_dir_env.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    managed_bin = tmp_path / "local" / "llama-panel" / "tools" / "cmake" / "bin"
+    managed_bin.mkdir(parents=True)
+    extra_dir = tmp_path / "extra-bin"
+    extra_dir.mkdir()
+    clean_dir_env.setenv("PATH", str(extra_dir))
+    platform = WindowsPlatform()
+    platform._refresh_environment_path()
+    parts = os.environ["PATH"].split(os.pathsep)
+    assert str(managed_bin) in parts
+    assert str(extra_dir) in parts
+
+
+def test_windows_probe_msvc_finds_cl(monkeypatch, tmp_path):
+    install = tmp_path / "VS"
+    cl = install / "VC" / "Tools" / "MSVC" / "14.44.35207" / "bin" / "Hostx64" / "x64" / "cl.exe"
+    cl.parent.mkdir(parents=True)
+    cl.write_text("", encoding="utf-8")
+
+    def fake_run(cmd, timeout=10, env=None):
+        assert cmd[0] == "vswhere.exe"
+        return 0, str(install)
+
+    monkeypatch.setattr("llama_panel.platform.windows.run", fake_run)
+    info = WindowsPlatform()._probe_msvc("vswhere.exe")
+    assert info["path"] == str(cl)
+    assert info["version"] == "14.44.35207"
+    assert info["install_path"] == str(install)
+
+
+def test_darwin_without_xcode_ignores_usr_bin_shims(monkeypatch, tmp_path, clean_dir_env):
+    _set_home(monkeypatch, tmp_path)
+    monkeypatch.setattr("llama_panel.platform.darwin.run", lambda *a, **k: (1, ""))
+
+    def fake_which(name):
+        return "/usr/bin/git" if name == "git" else None
+
+    monkeypatch.setattr("shutil.which", fake_which)
+    platform = DarwinPlatform()
+    tools = platform.tools()
+    assert tools["xcode"]["path"] == ""
+    assert tools["git"]["path"] == ""
+
+
 def test_linux_rocm_probe_parses_hipconfig(monkeypatch, tmp_path):
     clang = tmp_path / "lib" / "llvm" / "bin" / "clang++"
     clang.parent.mkdir(parents=True)

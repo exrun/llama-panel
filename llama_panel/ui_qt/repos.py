@@ -16,8 +16,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..services import builder, config, gitrepo
-from ..services.tasks import Job
+from ..services import builder, config, detect, gitrepo, toolchain
+from ..services.tasks import Job, run_command
 from . import dialogs, widgets
 
 BACKEND_PILL = {
@@ -57,14 +57,35 @@ class ReposPage(QWidget):
     # -- page -------------------------------------------------------------
     def refresh(self) -> None:
         widgets.clear_layout(self.body_layout)
+        download_button = widgets.button("下载官方仓库", on_click=self._download_official)
         add_button = widgets.button("添加仓库", "primary", self._add_repo)
         self.body_layout.addWidget(
             widgets.page_header(
                 "仓库",
                 f"共 {len(self.cfg.repos)} 个仓库 · 同步状态以最近一次「获取更新」为准",
-                [add_button],
+                [download_button, add_button],
             )
         )
+        missing_base = [
+            entry for entry in toolchain.status(self.win.info) if entry["required"] and not entry["ok"]
+        ]
+        if missing_base:
+            warning = widgets.card(spacing=8)
+            warning.layout().addWidget(widgets.card_title("编译环境不完整"))
+            names = "、".join(entry["label"] for entry in missing_base)
+            warning.layout().addWidget(
+                widgets.label(
+                    f"缺少：{names}。可以在「环境」页一键自动安装，安装后即可编译 llama.cpp。",
+                    "warnText",
+                    wrap=True,
+                )
+            )
+            warning.layout().addWidget(
+                widgets.button("打开环境页", "primary", lambda: self.win.show_page("environment")),
+                0,
+                Qt.AlignmentFlag.AlignLeft,
+            )
+            self.body_layout.addWidget(warning)
         if not self.cfg.repos:
             self.body_layout.addWidget(self._empty_state())
             return
@@ -76,11 +97,18 @@ class ReposPage(QWidget):
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
+        actions = widgets.hbox_layout(
+            widgets.button("下载官方仓库", "primary", self._download_official),
+            widgets.button("添加仓库", on_click=self._add_repo),
+            spacing=8,
+        )
+        action_widget = QWidget()
+        action_widget.setLayout(actions)
         layout.addWidget(
             widgets.empty_state(
                 "还没有仓库",
-                "添加一个已经 clone 的 llama.cpp 仓库，就能查看同步状态并一键编译。",
-                widgets.button("添加仓库", "primary", self._add_repo),
+                "点击「下载官方仓库」自动获取最新的 llama.cpp，或添加一个已经 clone 的仓库，就能查看同步状态并一键编译。",
+                action_widget,
             )
         )
         suggestion = Path.home() / "llama.cpp"
@@ -415,15 +443,19 @@ class ReposPage(QWidget):
         if path:
             self._add_path(path)
 
-    def _add_path(self, path: str) -> None:
-        info = gitrepo.validate(path)
+    def _register_path(
+        self,
+        path: str,
+        validation: dict | None = None,
+        env_info: dict | None = None,
+    ) -> tuple[dict | None, list[dict], dict]:
+        info = validation or gitrepo.validate(path)
         if not info["ok"]:
-            dialogs.alert(self.win, "无法添加", info.get("error", "未知错误"), "error")
-            return
+            return None, [], info
         root = info["root"]
-        if any(repo["path"] == root for repo in self.cfg.repos):
-            dialogs.alert(self.win, "已经添加过了", root, "info")
-            return
+        for repo in self.cfg.repos:
+            if repo["path"] == root:
+                return None, [], {**info, "duplicate": True}
         repo = {
             "id": config.new_id("rp"),
             "name": Path(root).name or root,
@@ -433,16 +465,94 @@ class ReposPage(QWidget):
             "pin": None,
             "last_fetch": None,
         }
+        state = gitrepo.state(root, repo["remote"], repo["branch"])
+        at, display = _stamp()
+        repo["last_fetch"] = {
+            "at": at,
+            "at_display": display,
+            "result": "ok",
+            "head": state["head"],
+            "remote_head": state.get("remote_head", ""),
+            "upstream": state.get("upstream", ""),
+            "ahead": state["ahead"],
+            "behind": state["behind"],
+            "dirty": state["dirty"],
+        }
         self.cfg.insert("repos", repo)
-        profiles = builder.default_profiles(repo, self.win.info)
+        profiles = builder.default_profiles(repo, env_info or self.win.info)
         for profile in profiles:
             profile["repo_id"] = repo["id"]
             self.cfg.insert("profiles", profile)
+        return repo, profiles, info
+
+    def _add_path(self, path: str) -> None:
+        self.win.refresh_toolchain_info()
+        info = gitrepo.validate(path)
+        if not info["ok"]:
+            dialogs.alert(self.win, "无法添加", info.get("error", "未知错误"), "error")
+            return
+        root = info["root"]
+        if any(repo["path"] == root for repo in self.cfg.repos):
+            dialogs.alert(self.win, "已经添加过了", root, "info")
+            return
+        repo, profiles, _info = self._register_path(root, info)
         self.cfg.save()
         self.refresh()
         self.win.toast(f"已添加，生成了 {len(profiles)} 个构建配置")
-        if info.get("warnings"):
-            dialogs.alert(self.win, "已添加，但有警告", "\n".join(info["warnings"]), "warning")
+        if _info.get("warnings"):
+            dialogs.alert(self.win, "已添加，但有警告", "\n".join(_info["warnings"]), "warning")
+
+    def _download_official(self) -> None:
+        self.win.refresh_toolchain_info()
+        missing = toolchain.missing(["git"], self.win.info)
+        install_ids: list[str] = []
+        if missing:
+            entry = missing[0]
+            if not entry["installable"]:
+                dialogs.alert(self.win, "缺少 Git", entry["detail"], "warning")
+                return
+            body = (
+                "下载 llama.cpp 仓库需要 Git，当前尚未安装。\n\n"
+                f"• Git：{entry['size']}"
+                + ("，需要管理员权限" if entry["admin"] else "，无需管理员权限")
+                + "\n\n是否自动安装 Git 并继续下载官方仓库？"
+            )
+            if not dialogs.confirm(self.win, "缺少 Git", body, accept_label="安装 Git 并继续"):
+                return
+            install_ids = ["git"]
+        target = gitrepo.default_clone_path()
+        body = (
+            f"将官方 llama.cpp 仓库克隆到：\n{target}\n\n"
+            "使用浅克隆（--depth 1）只下载最新版本，之后可在仓库卡片上「获取更新」。\n"
+            "下载完成后会自动添加到面板，并生成可用的构建配置。"
+        )
+        if not dialogs.confirm(self.win, "下载官方 llama.cpp 仓库", body, accept_label="开始下载"):
+            return
+        job = Job("clone", "下载官方仓库")
+
+        def work(j: Job) -> None:
+            info = detect.detect(force=True)
+            if install_ids:
+                j.add_line("下载仓库需要 Git，先安装 Git…")
+                info = toolchain.install_and_verify(j, install_ids, info)
+            j.result["info"] = info
+            j.add_line(f"克隆 {gitrepo.OFFICIAL_REPO_URL} 到 {target} …")
+            rc = run_command(
+                j,
+                gitrepo.clone_command(gitrepo.OFFICIAL_REPO_URL, target),
+                env=gitrepo.git_env(),
+            )
+            if rc != 0:
+                raise RuntimeError("git clone 失败，请查看日志中的网络或代理错误")
+            repo, profiles, reg_info = self._register_path(str(target), env_info=info)
+            if repo is None:
+                raise RuntimeError(reg_info.get("error") or "克隆完成但无法添加到面板")
+            self.cfg.save()
+            j.result["repo_id"] = repo["id"]
+            j.add_line(f"已添加仓库 {repo['name']}，生成了 {len(profiles)} 个构建配置。")
+
+        self.win.tasks.submit(job, work)
+        self.win.toast("已开始下载官方仓库")
 
     def _remove_repo(self, repo: dict) -> None:
         if not dialogs.confirm(
@@ -491,10 +601,40 @@ class ReposPage(QWidget):
         self.refresh()
 
     def _build(self, repo: dict, profile: dict) -> None:
+        self.win.refresh_toolchain_info()
+        missing = toolchain.missing_for_profile(profile, self.win.info)
+        install_ids: list[str] = []
+        if missing:
+            blocked = [entry for entry in missing if not entry.get("installable")]
+            if blocked:
+                body = "\n".join(
+                    f"• {entry['label']}：{entry.get('install_hint') or entry['detail']}" for entry in blocked
+                )
+                dialogs.alert(self.win, "缺少编译工具", body, "warning")
+                return
+            lines = [
+                f"• {entry['label']}：{entry['size']}"
+                + ("，需要管理员权限" if entry["admin"] else "，无需管理员权限")
+                for entry in missing
+            ]
+            body = (
+                f"编译「{profile['name']}」需要以下工具，当前尚未安装：\n\n"
+                + "\n".join(lines)
+                + "\n\n确认后将自动下载并安装，安装完成后自动继续编译。"
+            )
+            if not dialogs.confirm(self.win, "缺少编译工具", body, accept_label="安装并继续"):
+                return
+            install_ids = [entry["id"] for entry in missing]
         job = Job("build", f"编译 · {profile['name']}")
 
         def work(j: Job) -> None:
-            builder.build(j, self.cfg, profile, repo, self.win.info)
+            info = detect.detect(force=True)
+            if install_ids:
+                labels = "、".join(entry["label"] for entry in missing)
+                j.add_line(f"检测到缺少编译工具：{labels}")
+                info = toolchain.install_and_verify(j, install_ids, info)
+            j.result["info"] = info
+            builder.build(j, self.cfg, profile, repo, info)
 
         self.win.tasks.submit(job, work)
         self.win.toast("已加入构建队列")

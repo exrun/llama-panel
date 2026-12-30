@@ -71,7 +71,7 @@ def _run_selftest(app, win, out_dir: str | None) -> int:
     target = Path(out_dir) if out_dir else Path("selftest-out")
     target.mkdir(parents=True, exist_ok=True)
     report = {"version": __version__, "pages": []}
-    for name in ("repos", "installs", "models", "presets", "run"):
+    for name in ("repos", "environment", "installs", "models", "presets", "run"):
         win.show_page(name)
         for _ in range(6):
             app.processEvents()
@@ -95,6 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
+    from .platform import current as current_platform
     from .services import detect
     from .services.config import Config
     from .ui_qt import theme
@@ -105,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("llama-panel")
     app.setApplicationDisplayName("llama.cpp 面板")
     app.setDesktopFileName(__app_id__)
+    theme.apply_font(app, current_platform().key)
 
     if not args["selftest"]:
         command = ""
@@ -140,6 +142,8 @@ def main(argv: list[str] | None = None) -> int:
     win.show()
     if args["page"]:
         win.show_page(args["page"])
+    if not args["selftest"]:
+        QTimer.singleShot(400, win.environment_check_on_startup)
     if args["selftest"]:
         if args["start"]:
             win.start_preset_by_name(args["start"])

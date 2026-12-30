@@ -257,32 +257,208 @@ class WindowsPlatform(Platform):
             gpus.append(gpu)
         return gpus
 
+    # -- tools / environment -------------------------------------------------
+    def _registry_path_entries(self) -> list[str]:
+        if os.name != "nt":
+            return []
+        try:
+            import winreg
+        except ImportError:
+            return []
+        entries: list[str] = []
+        locations = (
+            (
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            ),
+            (winreg.HKEY_CURRENT_USER, "Environment"),
+        )
+        for root, subkey in locations:
+            try:
+                with winreg.OpenKey(root, subkey) as key:
+                    value, _kind = winreg.QueryValueEx(key, "Path")
+            except OSError:
+                continue
+            expanded = os.path.expandvars(str(value))
+            entries.extend(part.strip() for part in expanded.split(";") if part.strip())
+        return entries
+
+    def _refresh_environment_path(self) -> None:
+        """Pick up PATH changes made after this process started (e.g. winget install cmake).
+
+        A GUI app keeps the PATH it was launched with. Installing a tool with winget updates the
+        registry, so merge registry PATH entries plus well-known install locations into our PATH.
+        """
+        local = self._local_appdata()
+        program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        program_files_x86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+        managed = self.managed_tools_dir()
+        extra = [
+            managed / "cmake" / "bin",
+            managed / "git" / "cmd",
+            managed / "git" / "bin",
+            managed / "ninja",
+            local / "Microsoft" / "WindowsApps",
+            program_files / "CMake" / "bin",
+            program_files_x86 / "CMake" / "bin",
+            local / "Programs" / "CMake" / "bin",
+            program_files / "Git" / "cmd",
+            program_files / "Git" / "bin",
+            program_files_x86 / "Git" / "cmd",
+            local / "Programs" / "Git" / "cmd",
+        ]
+        cuda_root = program_files / "NVIDIA GPU Computing Toolkit" / "CUDA"
+        if cuda_root.is_dir():
+            for child in sorted(cuda_root.glob("v*"), reverse=True):
+                extra.append(child / "bin")
+        vulkan_root = program_files / "VulkanSDK"
+        if vulkan_root.is_dir():
+            for child in sorted(vulkan_root.iterdir(), reverse=True):
+                extra.append(child / "Bin")
+        current = os.environ.get("PATH", "")
+        parts = [str(p) for p in extra]
+        parts.extend(self._registry_path_entries())
+        parts.extend(current.split(os.pathsep))
+        merged: list[str] = []
+        seen: set[str] = set()
+        for part in parts:
+            if not part:
+                continue
+            key = os.path.normcase(part.rstrip("\\/"))
+            if key in seen or not Path(part).is_dir():
+                continue
+            seen.add(key)
+            merged.append(part)
+        if merged:
+            os.environ["PATH"] = os.pathsep.join(merged)
+
+    def _find_vswhere(self) -> str:
+        roots = [
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")),
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")),
+        ]
+        for root in roots:
+            candidate = root / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+            if candidate.is_file():
+                return str(candidate)
+        return ""
+
+    def _probe_msvc(self, vswhere: str) -> dict:
+        info = {"path": "", "version": "", "install_path": ""}
+        if not vswhere:
+            return info
+        rc, out = run(
+            [
+                vswhere,
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ],
+            20,
+        )
+        install_path = first_line(out) if rc == 0 else ""
+        if not install_path or not Path(install_path).is_dir():
+            return info
+        candidates = sorted(Path(install_path).glob("VC/Tools/MSVC/*/bin/Hostx64/x64/cl.exe"))
+        info["install_path"] = install_path
+        if candidates:
+            cl = candidates[-1]
+            info["path"] = str(cl)
+            info["version"] = cl.parents[3].name
+        else:
+            info["path"] = install_path
+        return info
+
+    def tools(self) -> dict:
+        self._refresh_environment_path()
+        tools = super().tools()
+        vswhere = self._find_vswhere()
+        tools["vswhere"] = {"path": vswhere, "version": ""}
+        tools["msvc"] = self._probe_msvc(vswhere)
+        return tools
+
+    def cuda(self) -> dict:
+        self._refresh_environment_path()
+        nvcc = shutil.which("nvcc") or ""
+        candidates: list[str] = []
+        for env_name in ("CUDA_PATH", "CUDA_HOME"):
+            root = os.environ.get(env_name)
+            if root:
+                candidates.append(str(Path(root) / "bin" / "nvcc.exe"))
+        for name, value in os.environ.items():
+            if name.startswith("CUDA_PATH_V") and value:
+                candidates.append(str(Path(value) / "bin" / "nvcc.exe"))
+        program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        cuda_root = program_files / "NVIDIA GPU Computing Toolkit" / "CUDA"
+        if cuda_root.is_dir():
+            for child in sorted(cuda_root.glob("v*"), reverse=True):
+                candidates.append(str(child / "bin" / "nvcc.exe"))
+        if not nvcc:
+            nvcc = next((candidate for candidate in candidates if Path(candidate).is_file()), "")
+        arch = ""
+        for gpu in self.nvidia_gpus():
+            if gpu.get("arch"):
+                arch = gpu["arch"]
+                break
+        if not nvcc:
+            return {"installed": False, "nvcc": "", "version": "", "arch": arch}
+        root = Path(nvcc).parent.parent
+        self._prepend_env_path([Path(nvcc).parent])
+        if not os.environ.get("CUDA_PATH") or not Path(os.environ["CUDA_PATH"]).is_dir():
+            os.environ["CUDA_PATH"] = str(root)
+        rc, out = run([nvcc, "--version"], 10)
+        version = ""
+        if rc == 0:
+            import re
+
+            match = re.search(r"release (\d+\.\d+)", out)
+            if match:
+                version = match.group(1)
+        return {
+            "installed": True,
+            "nvcc": nvcc,
+            "version": version,
+            "arch": arch,
+            "path": str(root),
+        }
+
     def vulkan(self) -> dict:
-        glslc = shutil.which("glslc") or ""
-        sdk = os.environ.get("VULKAN_SDK", "")
+        self._refresh_environment_path()
+        program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        sdk_dir: Path | None = None
+        env_sdk = os.environ.get("VULKAN_SDK", "")
+        if env_sdk and Path(env_sdk).is_dir():
+            sdk_dir = Path(env_sdk)
+        if sdk_dir is None:
+            vulkan_root = program_files / "VulkanSDK"
+            if vulkan_root.is_dir():
+                for child in sorted(vulkan_root.iterdir(), reverse=True):
+                    if (child / "Include" / "vulkan" / "vulkan.h").exists() or (
+                        child / "Bin" / "glslc.exe"
+                    ).exists():
+                        sdk_dir = child
+                        break
+        if sdk_dir is not None:
+            os.environ["VULKAN_SDK"] = str(sdk_dir)
+            self._prepend_env_path([sdk_dir / "Bin"])
+        glslc = ""
+        if sdk_dir is not None:
+            candidate = sdk_dir / "Bin" / "glslc.exe"
+            if candidate.is_file():
+                glslc = str(candidate)
+        if not glslc:
+            glslc = shutil.which("glslc") or ""
         loader = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "vulkan-1.dll"
-        headers = False
-        if sdk and Path(sdk, "Include", "vulkan", "vulkan.h").exists():
-            headers = True
+        headers = bool(sdk_dir is not None and (sdk_dir / "Include" / "vulkan" / "vulkan.h").exists())
         return {
             "available": bool(glslc and loader.exists() and headers),
             "icds": [],
             "loader": loader.exists(),
             "headers": headers,
             "glslc": glslc,
+            "sdk": str(sdk_dir) if sdk_dir is not None else "",
         }
-
-    def tools(self) -> dict:
-        tools = super().tools()
-        roots = [
-            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")),
-            Path(os.environ.get("ProgramFiles", r"C:\Program Files")),
-        ]
-        vswhere = ""
-        for root in roots:
-            candidate = root / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
-            if candidate.is_file():
-                vswhere = str(candidate)
-                break
-        tools["vswhere"] = {"path": vswhere, "version": ""}
-        return tools

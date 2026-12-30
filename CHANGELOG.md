@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Environment check**: new sidebar page showing Git, CMake, compiler, CUDA, Vulkan and ROCm status with version/path, download size and admin requirement; startup check opens it when basic compile tools are missing, and prompts (with a "don't ask again" option) when GPU backend tools for a detected GPU are missing; "Install" / "Install all missing tools" / "Re-detect" actions.
+- **One-click toolchain installation** (`services/toolchain.py`): portable CMake (Windows/Linux/macOS) and MinGit (Windows) downloaded from GitHub; MSVC Build Tools (`VCTools` workload + Windows SDK), CUDA Toolkit (`winget Nvidia.CUDA`) and Vulkan SDK (`winget KhronosGroup.VulkanSDK`) with UAC; Linux package managers via `pkexec`/`sudo` (including NVIDIA CUDA repo on Ubuntu/Debian, `cuda` on Arch, Vulkan packages); Xcode Command Line Tools prompt/wait on macOS. Installation runs as a streamed background job and re-detects/verifies afterwards.
+- **Build-time missing-tool prompt**: clicking *Build & Install* refreshes tool state (picking up tools installed with `winget` etc. without restart), lists missing tools with sizes and, after confirmation, installs them and automatically continues the build.
+- **Download official repository**: *Download official repo* button left of *Add repository*; confirms target (`~/llama.cpp`) and shallow-clones `ggml-org/llama.cpp`, installing Git first if needed, then registers the repo with default build profiles. Shallow repos fetch with `--depth 1` and checkout old refs on demand.
+- Default profiles now offer a CUDA profile when an NVIDIA GPU is present (even before nvcc is installed) and a Vulkan profile for other GPUs, so the build prompt can install the backend toolchain.
+
+### Fixed
+
+- Windows font clipping / incomplete labels: UI font is now an explicit CJK-capable family set by point size (Microsoft YaHei UI / PingFang SC / Noto CJK) and all stylesheet font sizes use `pt`; sidebar item height is computed from font metrics; wrapped empty-state text uses a fixed wrapping width.
+- Windows tool detection: `WindowsPlatform` refreshes `PATH` from the registry and searches standard install locations for CMake, Git, CUDA, Vulkan SDK and MinGit/CMake managed under the panel data dir; MSVC Build Tools are detected via `vswhere -requires ...VC.Tools.x86.x64`.
+- Empty-state descriptions and sidebar spacing regressions on high-DPI fonts.
+
 ## [0.2.0] - 2026-12-30
 
 Cross-platform release: Qt 6 UI and Windows packages.

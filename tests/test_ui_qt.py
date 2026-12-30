@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import textwrap
 import time
@@ -142,18 +143,317 @@ def test_all_pages_render(qapp, tmp_path):
     cfg, *_ = _make_cfg(tmp_path)
     win = _make_window(qapp, cfg)
     try:
-        for key in ("installs", "repos", "models", "presets", "run"):
+        for key in ("installs", "repos", "environment", "models", "presets", "run"):
             win.show_page(key)
             _pump(qapp, timeout=0.1)
             assert win.stack.currentWidget() is win.pages[key]
         # offscreen render works for every page
-        for key in ("repos", "models", "presets", "run"):
+        for key in ("repos", "environment", "models", "presets", "run"):
             win.show_page(key)
             _pump(qapp, timeout=0.1)
             pixmap = win.grab()
             assert pixmap.width() > 500 and pixmap.height() > 400
     finally:
         win.close()
+
+
+def test_sidebar_items_do_not_overlap(qapp, tmp_path):
+    cfg, *_ = _make_cfg(tmp_path)
+    win = _make_window(qapp, cfg)
+    try:
+        _pump(qapp, timeout=0.1)
+        sidebar = win.sidebar
+        rects = [sidebar.visualItemRect(sidebar.item(i)) for i in range(sidebar.count())]
+        assert len(rects) == 6
+        assert all(rect.height() >= 30 for rect in rects)
+        assert all(rects[i].top() >= rects[i - 1].bottom() for i in range(1, len(rects)))
+    finally:
+        win.close()
+
+
+def test_repos_page_download_official_left_of_add(qapp, tmp_path):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QPushButton
+
+    cfg, *_ = _make_cfg(tmp_path)
+    win = _make_window(qapp, cfg)
+    try:
+        win.show_page("repos")
+        _pump(qapp, timeout=0.1)
+        page = win.pages["repos"]
+        header = page.body_layout.itemAt(0).widget()
+        buttons = {button.text(): button for button in header.findChildren(QPushButton)}
+        assert "下载官方仓库" in buttons
+        assert "添加仓库" in buttons
+        download_x = buttons["下载官方仓库"].mapTo(header, QPoint(0, 0)).x()
+        add_x = buttons["添加仓库"].mapTo(header, QPoint(0, 0)).x()
+        assert download_x < add_x
+    finally:
+        win.close()
+
+
+def test_environment_page_lists_tools_and_install_buttons(qapp, tmp_path):
+    cfg, *_ = _make_cfg(tmp_path)
+    win = _make_window(qapp, cfg)
+    try:
+        win.show_page("environment")
+        _pump(qapp, timeout=0.1)
+        texts = _collect_texts(win.pages["environment"])
+        assert "环境检查" in texts
+        assert "Git" in texts
+        assert "CMake" in texts
+        assert "C/C++ 编译器" in texts
+        assert "安装" in texts
+    finally:
+        win.close()
+
+
+def test_build_prompts_for_missing_toolchain_and_continues_after_install(qapp, tmp_path, monkeypatch):
+    from llama_panel.services.tasks import Job
+    from llama_panel.ui_qt import repos as repos_ui
+
+    cfg, _src, _bindir = _make_cfg(tmp_path)
+    repo = {
+        "id": "rp_test",
+        "name": "llama.cpp",
+        "path": str(tmp_path / "llama.cpp"),
+        "remote": "origin",
+        "branch": "master",
+        "pin": None,
+        "last_fetch": None,
+    }
+    profile = {
+        "id": "pf_test",
+        "name": "CPU",
+        "repo_id": "rp_test",
+        "backend": "cpu",
+        "arch": "",
+        "build_dir": str(tmp_path / "build"),
+    }
+    cfg.insert("repos", repo)
+    cfg.insert("profiles", profile)
+    win = _make_window(qapp, cfg)
+    try:
+        win.refresh_toolchain_info = lambda: win.info
+        page = win.pages["repos"]
+        missing = [
+            {
+                "id": "cmake",
+                "label": "CMake",
+                "size": "约 60 MB",
+                "admin": False,
+                "installable": True,
+                "install_hint": "",
+                "detail": "未安装",
+            }
+        ]
+        monkeypatch.setattr(repos_ui.toolchain, "missing_for_profile", lambda p, i: missing)
+        calls = []
+        monkeypatch.setattr(
+            repos_ui.dialogs,
+            "confirm",
+            lambda *args, **kwargs: calls.append((args, kwargs)) or False,
+        )
+        submitted = []
+        monkeypatch.setattr(win.tasks, "submit", lambda job, fn: submitted.append((job, fn)))
+        page._build(repo, profile)
+        assert calls and calls[0][0][1] == "缺少编译工具"
+        assert submitted == []
+
+        monkeypatch.setattr(repos_ui.dialogs, "confirm", lambda *args, **kwargs: True)
+        updated_info = dict(INFO)
+        updated_info["disk_free_gib"] = 88
+        fresh_info = dict(INFO)
+        installed = []
+        built = []
+        monkeypatch.setattr(repos_ui.detect, "detect", lambda force=False: fresh_info)
+        monkeypatch.setattr(
+            repos_ui.toolchain,
+            "install_and_verify",
+            lambda job, ids, info: installed.append(ids) or updated_info,
+        )
+        monkeypatch.setattr(
+            repos_ui.builder,
+            "build",
+            lambda job, cfg, prof, rp, info: built.append(info),
+        )
+        page._build(repo, profile)
+        assert len(submitted) == 1
+        job, fn = submitted[0]
+        assert isinstance(job, Job) and job.kind == "build"
+        fn(job)
+        assert installed == [["cmake"]]
+        assert built == [updated_info]
+        assert job.result["info"] is updated_info
+    finally:
+        win.close()
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_download_official_repo_clones_and_registers(qapp, tmp_path, monkeypatch):
+    import subprocess
+
+    from llama_panel.ui_qt import repos as repos_ui
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    (origin / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.14)\n", encoding="utf-8")
+    (origin / "ggml").mkdir()
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "tester",
+        "GIT_AUTHOR_EMAIL": "tester@example.com",
+        "GIT_COMMITTER_NAME": "tester",
+        "GIT_COMMITTER_EMAIL": "tester@example.com",
+    }
+    subprocess.run(["git", "init", "-q", "-b", "main", str(origin)], check=True, env=env)
+    subprocess.run(["git", "-C", str(origin), "add", "."], check=True, env=env)
+    subprocess.run(["git", "-C", str(origin), "commit", "-q", "-m", "init"], check=True, env=env)
+
+    cfg, *_ = _make_cfg(tmp_path)
+    win = _make_window(qapp, cfg)
+    try:
+        win.refresh_toolchain_info = lambda: win.info
+        good_info = dict(INFO)
+        good_info["tools"] = {
+            "git": {"path": shutil.which("git") or "git", "version": ""},
+            "cmake": {"path": "/usr/bin/cmake", "version": ""},
+            "gcc": {"path": "/usr/bin/gcc", "version": ""},
+            "g++": {"path": "/usr/bin/g++", "version": ""},
+            "make": {"path": "/usr/bin/make", "version": ""},
+        }
+        target = tmp_path / "home" / "llama.cpp"
+        monkeypatch.setattr(repos_ui.detect, "detect", lambda force=False: good_info)
+        monkeypatch.setattr(repos_ui.toolchain, "missing", lambda ids, info: [])
+        monkeypatch.setattr(repos_ui.gitrepo, "default_clone_path", lambda: target)
+        monkeypatch.setattr(repos_ui.gitrepo, "OFFICIAL_REPO_URL", origin.as_uri())
+        monkeypatch.setattr(repos_ui.dialogs, "confirm", lambda *args, **kwargs: True)
+        submitted = []
+        monkeypatch.setattr(win.tasks, "submit", lambda job, fn: submitted.append((job, fn)))
+        win.pages["repos"]._download_official()
+        assert len(submitted) == 1
+        job, fn = submitted[0]
+        assert job.kind == "clone"
+        fn(job)
+        assert (target / "CMakeLists.txt").exists()
+        assert job.result["info"] is good_info
+        repo_id = job.result["repo_id"]
+        assert any(repo["id"] == repo_id and repo["path"] == str(target) for repo in cfg.repos)
+        assert any(profile["repo_id"] == repo_id for profile in cfg.profiles)
+        assert any("克隆" in line for line in job.log)
+    finally:
+        win.close()
+
+
+def test_toolchain_job_updates_window_info(qapp, tmp_path, monkeypatch):
+    from llama_panel.ui_qt import window as window_ui
+
+    cfg, *_ = _make_cfg(tmp_path)
+    win = _make_window(qapp, cfg)
+    try:
+        updated = dict(INFO)
+        updated["disk_free_gib"] = 77
+        monkeypatch.setattr(window_ui.detect, "detect", lambda force=False: updated)
+        monkeypatch.setattr(
+            window_ui.toolchain,
+            "install_and_verify",
+            lambda job, ids, info: job.add_line("installed") or updated,
+        )
+        job = win.install_tools(["cmake"])
+        assert _pump(qapp, lambda: job.status == "ok", timeout=10)
+        assert _pump(qapp, lambda: win.info is updated, timeout=5)
+    finally:
+        win.close()
+
+
+def test_startup_environment_check_opens_environment_page(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from llama_panel.ui_qt import window as window_ui
+
+    cfg, *_ = _make_cfg(tmp_path)
+    win = _make_window(qapp, cfg)
+    try:
+        calls = []
+
+        class FakeBox:
+            Icon = QMessageBox.Icon
+            ButtonRole = QMessageBox.ButtonRole
+
+            def __init__(self, parent=None):
+                self.buttons = {}
+
+            def setWindowTitle(self, text):
+                calls.append(("title", text))
+
+            def setText(self, text):
+                calls.append(("text", text))
+
+            def setInformativeText(self, text):
+                calls.append(("info", text))
+
+            def setIcon(self, icon):
+                pass
+
+            def setCheckBox(self, checkbox):
+                self.checkbox = checkbox
+
+            def addButton(self, text, role):
+                button = object()
+                self.buttons[text] = button
+                return button
+
+            def exec(self):
+                return 0
+
+            def clickedButton(self):
+                return self.buttons.get("打开环境页")
+
+        monkeypatch.setattr(window_ui, "QMessageBox", FakeBox)
+        win.show_page("installs")
+        win.environment_check_on_startup()
+        assert any("编译环境不完整" in str(value) for _key, value in calls)
+        assert win.stack.currentWidget() is win.pages["environment"]
+
+        # When all required tools are present the dialog is not shown.
+        ready = dict(INFO)
+        ready["tools"] = {
+            "git": {"path": "/usr/bin/git", "version": ""},
+            "cmake": {"path": "/usr/bin/cmake", "version": ""},
+            "gcc": {"path": "/usr/bin/gcc", "version": ""},
+            "g++": {"path": "/usr/bin/g++", "version": ""},
+            "make": {"path": "/usr/bin/make", "version": ""},
+        }
+        win.info = ready
+
+        def boom(*args, **kwargs):
+            raise AssertionError("dialog should not be shown when tools are ready")
+
+        monkeypatch.setattr(window_ui, "QMessageBox", boom)
+        win.environment_check_on_startup()
+
+        # Missing GPU backend tooling shows an optional prompt when base tools are ready.
+        ready_gpu = dict(ready)
+        ready_gpu["gpus"] = [{"vendor": "nvidia", "name": "RTX", "arch": "86"}]
+        ready_gpu["cuda"] = {"installed": False, "arch": "86"}
+        win.info = ready_gpu
+        calls.clear()
+        monkeypatch.setattr(window_ui, "QMessageBox", FakeBox)
+        win.environment_check_on_startup()
+        assert any("GPU 后端工具" in str(value) for _key, value in calls)
+    finally:
+        win.close()
+
+
+def test_theme_uses_point_font_sizes(qapp):
+    import re
+
+    qss = theme.build_qss(theme.DARK)
+    sizes = re.findall(r"font-size:\s*([^;]+);", qss)
+    assert sizes
+    assert all(size.strip().endswith("pt") for size in sizes)
+    theme.apply_font(qapp, "windows")
+    assert qapp.font().pointSizeF() == pytest.approx(10.0)
 
 
 def test_presets_spec_section_and_preview(qapp, tmp_path):

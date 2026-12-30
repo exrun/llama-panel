@@ -1,0 +1,1041 @@
+"""Compiler toolchain checks and cross-platform automatic installation.
+
+The panel can install missing build prerequisites without asking the user to type shell
+commands: portable CMake (all platforms), MinGit on Windows, MSVC Build Tools, CUDA Toolkit,
+Vulkan SDK, Linux packages via the distro package manager (pkexec/sudo) and Xcode Command
+Line Tools on macOS.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform as _platform
+import shlex
+import shutil
+import tarfile
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+from ..platform import current as current_platform
+from ..platform.base import run as _run_tool
+from . import detect
+from .tasks import Cancelled, capture, run_command
+
+LABELS = {
+    "git": "Git",
+    "cmake": "CMake",
+    "compiler": "C/C++ 编译器",
+    "cuda": "CUDA Toolkit",
+    "vulkan": "Vulkan SDK",
+    "rocm": "ROCm / HIP SDK",
+}
+
+DESCRIPTIONS = {
+    "git": "克隆 llama.cpp 仓库、获取更新",
+    "cmake": "生成构建文件（CMake）",
+    "compiler": "编译 C/C++ 源码",
+    "cuda": "NVIDIA 显卡加速（nvcc）",
+    "vulkan": "跨厂商 GPU 加速（glslc + Vulkan SDK）",
+    "rocm": "AMD 显卡加速（HIP / ROCm）",
+}
+
+CMAKE_ASSET_SUFFIX = {
+    ("windows", "x86_64"): "windows-x86_64.zip",
+    ("linux", "x86_64"): "linux-x86_64.tar.gz",
+    ("linux", "aarch64"): "linux-aarch64.tar.gz",
+    ("darwin", "universal"): "macos-universal.tar.gz",
+}
+
+VS_BOOTSTRAPPER_URL = "https://aka.ms/vs/17/release/vs_BuildTools.exe"
+WINGET_PACKAGES = {"cuda": "Nvidia.CUDA", "vulkan": "KhronosGroup.VulkanSDK"}
+
+
+class ToolchainError(RuntimeError):
+    pass
+
+
+def _platform_key(info: dict | None = None) -> str:
+    return (info or {}).get("platform") or current_platform().key
+
+
+def component_label(component_id: str, key: str) -> str:
+    if component_id == "compiler":
+        if key == "windows":
+            return "MSVC Build Tools（Visual Studio）"
+        if key == "darwin":
+            return "Xcode Command Line Tools"
+        return "C/C++ 编译器"
+    return LABELS.get(component_id, component_id)
+
+
+def _arch_name() -> str:
+    machine = _platform.machine().lower()
+    if machine in ("x86_64", "amd64", "x64"):
+        return "x86_64"
+    if machine in ("aarch64", "arm64"):
+        return "aarch64"
+    return machine
+
+
+def _linux_pm() -> str:
+    for name in ("apt-get", "pacman", "dnf", "zypper"):
+        if shutil.which(name):
+            return name
+    return ""
+
+
+def _winget_path() -> str:
+    found = shutil.which("winget")
+    if found:
+        return found
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidate = Path(local) / "Microsoft" / "WindowsApps" / "winget.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return ""
+
+
+def _size_admin(component_id: str, key: str) -> tuple[str, bool]:
+    if component_id == "cmake":
+        return "约 55–90 MB", False
+    if component_id == "git":
+        if key == "windows":
+            return "约 50 MB", False
+        if key == "darwin":
+            return "约 1.5–3 GB（含 Xcode 命令行工具）", False
+        return "约 10–30 MB", True
+    if component_id == "compiler":
+        if key == "windows":
+            return "约 4–8 GB", True
+        if key == "darwin":
+            return "约 1.5–3 GB", False
+        return "约 100–300 MB", True
+    if component_id == "cuda":
+        if key == "windows":
+            return "约 3–4 GB", True
+        return "约 3–5 GB", True
+    if component_id == "vulkan":
+        if key == "windows":
+            return "约 1–2 GB", True
+        if key == "linux":
+            return "约 100–300 MB", True
+        return "约 500 MB", False
+    if component_id == "rocm":
+        return "约 5–8 GB", True
+    return "大小未知", False
+
+
+def _install_support(component_id: str, key: str, info: dict) -> tuple[bool, str]:
+    """Return (installable, manual hint)."""
+    if component_id == "cmake":
+        return True, ""
+    if component_id == "git":
+        if key == "windows":
+            return True, ""
+        if key == "darwin":
+            return True, ""
+        if _linux_pm():
+            return True, ""
+        return False, "未找到 apt/dnf/pacman/zypper，请用系统包管理器安装 git"
+    if component_id == "compiler":
+        if key == "windows":
+            return True, ""
+        if key == "darwin":
+            return True, ""
+        if _linux_pm():
+            return True, ""
+        return False, "未找到 apt/dnf/pacman/zypper，请手动安装 gcc/g++ 与 make"
+    if component_id == "cuda":
+        if key == "windows":
+            if _winget_path():
+                return True, ""
+            return False, "未找到 winget，请手动安装：https://developer.nvidia.com/cuda-downloads"
+        if key == "darwin":
+            return False, "macOS 不支持 CUDA，请使用 Metal 后端"
+        pm = _linux_pm()
+        if pm in ("apt-get", "pacman", "dnf"):
+            return True, ""
+        return False, "请手动安装 CUDA Toolkit：https://developer.nvidia.com/cuda-downloads"
+    if component_id == "vulkan":
+        if key == "windows":
+            if _winget_path():
+                return True, ""
+            return False, "未找到 winget，请从 https://vulkan.lunarg.com/sdk/home 下载 Vulkan SDK"
+        if key == "darwin":
+            return False, "请从 https://vulkan.lunarg.com/sdk/home 下载 macOS Vulkan SDK"
+        pm = _linux_pm()
+        if pm in ("apt-get", "pacman"):
+            return True, ""
+        if pm == "dnf":
+            return True, ""
+        return False, "请安装 Vulkan SDK（libvulkan-dev、vulkan-tools、glslc）"
+    if component_id == "rocm":
+        if key == "linux" and _linux_pm() == "pacman":
+            return True, ""
+        if key == "windows":
+            return (
+                False,
+                "请安装 AMD ROCm HIP SDK：https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html",
+            )
+        return False, "请参考 ROCm 安装文档：https://rocm.docs.amd.com/projects/install-on-linux/"
+    return False, "无法自动安装"
+
+
+def _entry(
+    component_id: str,
+    key: str,
+    info: dict,
+    *,
+    required: bool,
+    ok: bool,
+    applicable: bool,
+    path: str = "",
+    version: str = "",
+    missing_detail: str = "",
+) -> dict:
+    label = component_label(component_id, key)
+    installable, install_hint = _install_support(component_id, key, info)
+    if component_id == "compiler" and key == "darwin" and not ok:
+        # Xcode Command Line Tools include clang, make and git.
+        installable, install_hint = _install_support("git", key, info)
+    size, admin = _size_admin(component_id, key)
+    if ok:
+        detail = path
+        if version:
+            detail = f"{detail} · {version}" if detail else version
+    elif not applicable:
+        detail = "未检测到对应硬件，当前不需要"
+    else:
+        detail = missing_detail or "未安装"
+        if installable:
+            detail += f" · 可自动安装（{size}"
+            detail += "，需要管理员权限）" if admin else "，无需管理员权限）"
+        elif install_hint:
+            detail += f" · {install_hint}"
+    return {
+        "id": component_id,
+        "label": label,
+        "description": DESCRIPTIONS.get(component_id, ""),
+        "required": required,
+        "ok": bool(ok),
+        "applicable": bool(applicable),
+        "path": path if ok else "",
+        "version": version if ok else "",
+        "detail": detail,
+        "missing_detail": missing_detail,
+        "installable": bool(installable),
+        "install_hint": install_hint,
+        "size": size,
+        "admin": bool(admin),
+    }
+
+
+def status(info: dict | None = None) -> list[dict]:
+    info = info if info is not None else detect.detect()
+    key = _platform_key(info)
+    tools = info.get("tools") or {}
+    gpus = info.get("gpus") or []
+    entries: list[dict] = []
+
+    git = tools.get("git") or {}
+    entries.append(
+        _entry(
+            "git",
+            key,
+            info,
+            required=True,
+            ok=bool(git.get("path")),
+            applicable=True,
+            path=str(git.get("path", "")),
+            version=str(git.get("version", "") or ""),
+            missing_detail="未安装",
+        )
+    )
+
+    cmake = tools.get("cmake") or {}
+    entries.append(
+        _entry(
+            "cmake",
+            key,
+            info,
+            required=True,
+            ok=bool(cmake.get("path")),
+            applicable=True,
+            path=str(cmake.get("path", "")),
+            version=str(cmake.get("version", "") or ""),
+            missing_detail="未安装",
+        )
+    )
+
+    if key == "windows":
+        msvc = tools.get("msvc") or {}
+        cl = tools.get("cl") or {}
+        compiler_path = str(msvc.get("path") or cl.get("path") or "")
+        compiler_version = str(msvc.get("version") or cl.get("version") or "")
+        if compiler_version:
+            compiler_version = f"MSVC {compiler_version}"
+        compiler_ok = bool(compiler_path)
+        compiler_missing = "未找到带 C++ 工具链的 Visual Studio / Build Tools"
+    elif key == "darwin":
+        xcode = tools.get("xcode") or {}
+        compiler_path = str(xcode.get("path", ""))
+        compiler_version = ""
+        compiler_ok = bool(compiler_path)
+        compiler_missing = "未安装 Xcode Command Line Tools"
+    else:
+        c_path = ""
+        cxx_path = ""
+        for name in ("gcc", "clang", "cc"):
+            candidate = (tools.get(name) or {}).get("path")
+            if candidate:
+                c_path = str(candidate)
+                break
+        for name in ("g++", "clang++", "c++"):
+            candidate = (tools.get(name) or {}).get("path")
+            if candidate:
+                cxx_path = str(candidate)
+                break
+        build_path = ""
+        for name in ("make", "ninja"):
+            candidate = (tools.get(name) or {}).get("path")
+            if candidate:
+                build_path = str(candidate)
+                break
+        missing_parts = []
+        if not c_path:
+            missing_parts.append("C 编译器")
+        if not cxx_path:
+            missing_parts.append("C++ 编译器")
+        if not build_path:
+            missing_parts.append("make/ninja")
+        compiler_ok = bool(c_path and cxx_path and build_path)
+        compiler_path = c_path or cxx_path or build_path
+        compiler_version = ""
+        if compiler_ok:
+            driver = cxx_path or c_path
+            compiler_version = str((tools.get("g++") or tools.get("clang++") or {}).get("version") or "")
+            if not compiler_version and driver:
+                compiler_version = Path(driver).name
+        compiler_missing = "缺少 " + "、".join(missing_parts) if missing_parts else "未安装"
+    entries.append(
+        _entry(
+            "compiler",
+            key,
+            info,
+            required=True,
+            ok=compiler_ok,
+            applicable=True,
+            path=compiler_path,
+            version=compiler_version,
+            missing_detail=compiler_missing,
+        )
+    )
+
+    cuda = info.get("cuda") or {}
+    cuda_ok = bool(cuda.get("installed"))
+    has_nvidia = any(gpu.get("vendor") == "nvidia" for gpu in gpus)
+    cuda_path = str(cuda.get("nvcc") or cuda.get("path") or "")
+    cuda_version = str(cuda.get("version") or "")
+    if cuda_ok and cuda.get("arch"):
+        cuda_version = f"CUDA {cuda_version}" if cuda_version else "CUDA"
+        cuda_version += f" · 计算能力 {cuda['arch']}"
+    elif cuda_ok and cuda_version:
+        cuda_version = f"CUDA {cuda_version}"
+    entries.append(
+        _entry(
+            "cuda",
+            key,
+            info,
+            required=False,
+            ok=cuda_ok,
+            applicable=key in ("windows", "linux") and (cuda_ok or has_nvidia),
+            path=cuda_path,
+            version=cuda_version,
+            missing_detail="未检测到 nvcc（CUDA Toolkit）",
+        )
+    )
+
+    vulkan = info.get("vulkan") or {}
+    vulkan_ok = bool(vulkan.get("glslc") and vulkan.get("headers") and vulkan.get("loader"))
+    missing_vulkan = []
+    if not vulkan.get("glslc"):
+        missing_vulkan.append("glslc")
+    if not vulkan.get("headers"):
+        missing_vulkan.append("Vulkan 头文件")
+    if not vulkan.get("loader"):
+        missing_vulkan.append("Vulkan loader")
+    entries.append(
+        _entry(
+            "vulkan",
+            key,
+            info,
+            required=False,
+            ok=vulkan_ok,
+            applicable=(key in ("windows", "linux") and (vulkan_ok or bool(gpus)))
+            or (key == "darwin" and vulkan_ok),
+            path=str(vulkan.get("glslc") or vulkan.get("sdk") or ""),
+            version="",
+            missing_detail="缺少 " + "、".join(missing_vulkan) if missing_vulkan else "未安装",
+        )
+    )
+
+    rocm = info.get("rocm") or {}
+    rocm_ok = bool(rocm.get("installed"))
+    rocm_version = ""
+    if rocm_ok:
+        rocm_version = f"ROCm {rocm.get('version') or '已安装'}"
+    entries.append(
+        _entry(
+            "rocm",
+            key,
+            info,
+            required=False,
+            ok=rocm_ok,
+            applicable=key in ("windows", "linux")
+            and (rocm_ok or any(gpu.get("vendor") == "amd" for gpu in gpus)),
+            path=str(rocm.get("path", "")),
+            version=rocm_version,
+            missing_detail="未检测到 ROCm / hipcc",
+        )
+    )
+    return entries
+
+
+def _entries_by_id(info: dict | None = None) -> dict[str, dict]:
+    return {entry["id"]: entry for entry in status(info)}
+
+
+def missing(component_ids: list[str], info: dict | None = None) -> list[dict]:
+    entries = _entries_by_id(info)
+    result = []
+    for component_id in component_ids:
+        entry = entries.get(component_id)
+        if entry is not None and not entry["ok"]:
+            result.append(entry)
+    return result
+
+
+def missing_for_profile(profile: dict, info: dict | None = None) -> list[dict]:
+    backend = profile.get("backend", "cpu")
+    needed = ["git", "cmake", "compiler"]
+    backend_component = {"hip": "rocm", "cuda": "cuda", "vulkan": "vulkan"}.get(backend)
+    if backend_component and backend_component not in needed:
+        needed.append(backend_component)
+    return missing(needed, info)
+
+
+# -- downloads / archives -----------------------------------------------------
+
+
+def _downloads_dir() -> Path:
+    path = current_platform().cache_dir() / "downloads"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _http_json(url: str, timeout: float = 30) -> dict:
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "llama-panel",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _github_assets(repo: str) -> tuple[str, list[dict]]:
+    data = _http_json(f"https://api.github.com/repos/{repo}/releases/latest")
+    assets = []
+    for asset in data.get("assets", []):
+        assets.append(
+            {
+                "name": str(asset.get("name", "")),
+                "url": str(asset.get("browser_download_url", "")),
+                "size": int(asset.get("size", 0) or 0),
+            }
+        )
+    return str(data.get("tag_name", "")), assets
+
+
+def _download_file(job, url: str, dest: Path, label: str, attempts: int = 3) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    temp = dest.with_name(dest.name + ".part")
+    job.add_line(f"下载 {label}：{url}")
+    curl = shutil.which("curl")
+    if curl:
+        try:
+            rc = run_command(
+                job,
+                [
+                    curl,
+                    "--location",
+                    "--fail",
+                    "--silent",
+                    "--show-error",
+                    "--retry",
+                    "3",
+                    "--retry-delay",
+                    "2",
+                    "--connect-timeout",
+                    "30",
+                    "--output",
+                    str(temp),
+                    url,
+                ],
+            )
+        except Cancelled:
+            temp.unlink(missing_ok=True)
+            raise
+        if rc == 0 and temp.is_file() and temp.stat().st_size > 0:
+            temp.replace(dest)
+            job.add_line(f"下载完成：{label}（{dest.stat().st_size / 1048576:.1f} MB）")
+            return
+        temp.unlink(missing_ok=True)
+        job.add_line("curl 下载失败，改用内置下载器重试…")
+    last_error: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        request = urllib.request.Request(url, headers={"User-Agent": "llama-panel"})
+        last_bucket = -1
+        try:
+            with urllib.request.urlopen(request, timeout=90) as response, open(temp, "wb") as handle:
+                total = int(response.headers.get("Content-Length") or 0)
+                done = 0
+                while True:
+                    if job.cancel_event.is_set():
+                        raise Cancelled()
+                    chunk = response.read(256 * 1024)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    done += len(chunk)
+                    if total:
+                        percent = int(done * 100 / total)
+                        bucket = percent // 10
+                        if bucket != last_bucket:
+                            last_bucket = bucket
+                            job.add_line(
+                                f"  {label}: {percent}% ({done / 1048576:.1f} / {total / 1048576:.1f} MB)"
+                            )
+            temp.replace(dest)
+            return
+        except Cancelled:
+            temp.unlink(missing_ok=True)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            temp.unlink(missing_ok=True)
+            if attempt < attempts:
+                job.add_line(f"下载 {label} 失败（{exc}），正在重试 {attempt}/{attempts - 1}…")
+                time.sleep(1.5 * attempt)
+    raise ToolchainError(f"下载 {label} 失败：{last_error}")
+
+
+def _extract_archive(job, archive: Path, dest: Path, expected_rel: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    staging = dest.parent / f".{dest.name}.extract"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    try:
+        if archive.name.lower().endswith(".zip"):
+            with zipfile.ZipFile(archive) as bundle:
+                bundle.extractall(staging)
+        else:
+            with tarfile.open(archive, "r:*") as bundle:
+                try:
+                    bundle.extractall(staging, filter="data")
+                except TypeError:  # Python 3.10 does not have the filter parameter
+                    bundle.extractall(staging)
+        children = list(staging.iterdir())
+        inner = children[0] if len(children) == 1 and children[0].is_dir() else staging
+        if not (inner / expected_rel).exists():
+            found = list(inner.rglob(expected_rel.name))
+            if found:
+                # Keep the directory that contains the expected relative path.
+                inner = found[0].parent
+                for _part in expected_rel.parts[:-1]:
+                    inner = inner.parent
+            else:
+                raise ToolchainError(f"解压后找不到 {expected_rel}")
+        if dest.exists():
+            shutil.rmtree(dest)
+        if inner == staging:
+            staging.rename(dest)
+        else:
+            inner.rename(dest)
+            shutil.rmtree(staging, ignore_errors=True)
+    except ToolchainError:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    except Exception as exc:  # noqa: BLE001
+        shutil.rmtree(staging, ignore_errors=True)
+        raise ToolchainError(f"解压 {archive.name} 失败：{exc}") from exc
+
+
+def _install_cmake(job, info: dict, entry: dict) -> None:
+    key = _platform_key(info)
+    if key == "darwin":
+        arch = "universal"
+    else:
+        arch = _arch_name()
+    suffix = CMAKE_ASSET_SUFFIX.get((key, arch))
+    if not suffix:
+        raise ToolchainError(f"当前平台暂不支持自动下载 CMake（{key}/{arch}）")
+    job.add_line("查询最新 CMake 版本…")
+    tag, assets = _github_assets("Kitware/CMake")
+    matches = [a for a in assets if a["name"].startswith("cmake-") and a["name"].endswith(suffix)]
+    if not matches:
+        raise ToolchainError(f"没有找到适用于 {key}/{arch} 的 CMake 安装包")
+    asset = matches[0]
+    job.add_line(f"CMake 最新版本：{tag}")
+    archive = _downloads_dir() / asset["name"]
+    expected_size = asset["size"]
+    if archive.is_file() and (not expected_size or archive.stat().st_size == expected_size):
+        job.add_line("使用已下载的 CMake 安装包缓存")
+    else:
+        _download_file(job, asset["url"], archive, asset["name"])
+    dest = current_platform().managed_tools_dir() / "cmake"
+    executable = "cmake.exe" if key == "windows" else "cmake"
+    expected = Path("bin") / executable
+    job.add_line(f"解压 CMake 到 {dest}…")
+    _extract_archive(job, archive, dest, expected)
+    if not (dest / expected).is_file():
+        raise ToolchainError("CMake 解压后找不到可执行文件")
+
+
+def _install_git_windows(job, info: dict, entry: dict) -> None:
+    job.add_line("查询最新 Git for Windows（MinGit）版本…")
+    tag, assets = _github_assets("git-for-windows/git")
+    matches = [
+        a
+        for a in assets
+        if a["name"].startswith("MinGit-")
+        and a["name"].endswith("-64-bit.zip")
+        and "busybox" not in a["name"]
+    ]
+    if not matches:
+        raise ToolchainError("没有找到适用于 Windows x64 的 MinGit 安装包")
+    asset = matches[0]
+    job.add_line(f"MinGit 版本：{tag}")
+    archive = _downloads_dir() / asset["name"]
+    if archive.is_file() and (not asset["size"] or archive.stat().st_size == asset["size"]):
+        job.add_line("使用已下载的 MinGit 安装包缓存")
+    else:
+        _download_file(job, asset["url"], archive, asset["name"])
+    dest = current_platform().managed_tools_dir() / "git"
+    job.add_line(f"解压 MinGit 到 {dest}…")
+    _extract_archive(job, archive, dest, Path("cmd") / "git.exe")
+    if not (dest / "cmd" / "git.exe").is_file():
+        raise ToolchainError("MinGit 解压后找不到 git.exe")
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _run_elevated(job, exe: str, args: list[str], label: str) -> None:
+    if os.name != "nt":
+        raise ToolchainError(f"只能在 Windows 上安装 {label}")
+    job.add_line("将弹出管理员权限确认（UAC），请点击「是」…")
+    ps_args = ", ".join(_ps_quote(arg) for arg in args)
+    script = (
+        f"$p = Start-Process -FilePath {_ps_quote(exe)} -ArgumentList @({ps_args}) "
+        "-Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode"
+    )
+    rc = run_command(
+        job,
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+    )
+    if rc in (3010, 1641):
+        job.add_line("安装程序提示需要重启系统才能完全生效，请重启后再继续。")
+        return
+    if rc != 0:
+        tail = "\n".join(job.tail(12)).lower()
+        if "canceled" in tail or "cancelled" in tail or "取消" in tail:
+            raise ToolchainError(f"已取消管理员授权，未安装 {label}")
+        raise ToolchainError(f"{label} 安装失败（退出码 {rc}），请查看日志")
+
+
+def _install_windows_msvc(job, info: dict, entry: dict) -> None:
+    exe = _downloads_dir() / "vs_BuildTools.exe"
+    if not (exe.is_file() and exe.stat().st_size > 100_000):
+        job.add_line("下载 Visual Studio Build Tools 引导程序…")
+        _download_file(job, VS_BOOTSTRAPPER_URL, exe, "vs_BuildTools.exe")
+    job.add_line("开始安装 MSVC C++ 生成工具与 Windows SDK（约 4–8 GB，可能需要 10–20 分钟）…")
+    _run_elevated(
+        job,
+        str(exe),
+        [
+            "--quiet",
+            "--wait",
+            "--norestart",
+            "--add",
+            "Microsoft.VisualStudio.Workload.VCTools",
+            "--includeRecommended",
+        ],
+        "MSVC Build Tools",
+    )
+
+
+def _install_windows_cuda(job, info: dict, entry: dict) -> None:
+    winget = _winget_path()
+    if not winget:
+        raise ToolchainError(entry.get("install_hint") or "未找到 winget，无法自动安装 CUDA Toolkit")
+    job.add_line("开始安装 NVIDIA CUDA Toolkit（约 3–4 GB，可能需要 10–20 分钟）…")
+    _run_elevated(
+        job,
+        winget,
+        [
+            "install",
+            "--id",
+            WINGET_PACKAGES["cuda"],
+            "-e",
+            "--source",
+            "winget",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+            "--silent",
+        ],
+        "CUDA Toolkit",
+    )
+
+
+def _install_windows_vulkan(job, info: dict, entry: dict) -> None:
+    winget = _winget_path()
+    if not winget:
+        raise ToolchainError(entry.get("install_hint") or "未找到 winget，无法自动安装 Vulkan SDK")
+    job.add_line("开始安装 Vulkan SDK（约 1–2 GB）…")
+    _run_elevated(
+        job,
+        winget,
+        [
+            "install",
+            "--id",
+            WINGET_PACKAGES["vulkan"],
+            "-e",
+            "--source",
+            "winget",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+            "--silent",
+        ],
+        "Vulkan SDK",
+    )
+
+
+def _absolute_argv(argv: list[str]) -> list[str]:
+    if not argv:
+        return argv
+    executable = shutil.which(argv[0]) or argv[0]
+    return [executable, *argv[1:]]
+
+
+def _run_privileged(job, argv: list[str], env_extra: dict | None = None) -> int:
+    command = _absolute_argv(argv)
+    is_root = os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() == 0
+    if is_root:
+        return run_command(job, command, env=env_extra)
+    env_binary = shutil.which("env") or "env"
+    env_prefix = [env_binary, *[f"{key}={value}" for key, value in env_extra.items()]] if env_extra else []
+    pkexec = shutil.which("pkexec")
+    if pkexec:
+        job.add_line("需要管理员权限：请在弹出的授权窗口中输入密码。")
+        return run_command(job, [pkexec, *env_prefix, *command])
+    sudo = shutil.which("sudo")
+    if sudo:
+        rc, _out = capture([sudo, "-n", "true"], timeout=5)
+        if rc == 0:
+            return run_command(job, [sudo, *env_prefix, *command])
+    printable = " ".join(shlex.quote(part) for part in argv)
+    raise ToolchainError(f"需要管理员权限，但无法弹出授权窗口。请在终端中手动运行：sudo {printable}")
+
+
+APT_ENV = {"DEBIAN_FRONTEND": "noninteractive"}
+
+
+def _apt_update(job, force: bool = False) -> int:
+    if not force and getattr(job, "_apt_updated", False):
+        return 0
+    rc = _run_privileged(job, ["apt-get", "update"], APT_ENV)
+    if rc == 0:
+        job._apt_updated = True
+    return rc
+
+
+def _apt_install(job, packages: list[str], update: bool = True, force_update: bool = False) -> int:
+    if update:
+        rc = _apt_update(job, force=force_update)
+        if rc != 0:
+            return rc
+    return _run_privileged(
+        job,
+        ["apt-get", "install", "-y", "--no-install-recommends", *packages],
+        APT_ENV,
+    )
+
+
+def _pm_install(job, packages: list[str], update: bool = True) -> int:
+    pm = _linux_pm()
+    if pm == "apt-get":
+        return _apt_install(job, packages, update=update)
+    if pm == "pacman":
+        return _run_privileged(job, ["pacman", "-S", "--needed", "--noconfirm", *packages])
+    if pm == "dnf":
+        return _run_privileged(job, ["dnf", "install", "-y", *packages])
+    if pm == "zypper":
+        return _run_privileged(job, ["zypper", "--non-interactive", "install", *packages])
+    raise ToolchainError("未找到受支持的软件包管理器（apt/dnf/pacman/zypper）")
+
+
+def _linux_packages(component_id: str) -> list[str]:
+    pm = _linux_pm()
+    if component_id == "git":
+        return ["git"]
+    if component_id == "compiler":
+        if pm == "pacman":
+            return ["base-devel"]
+        if pm == "dnf":
+            return ["gcc", "gcc-c++", "make"]
+        if pm == "zypper":
+            return ["gcc", "gcc-c++", "make"]
+        return ["build-essential"]
+    if component_id == "vulkan":
+        if pm == "pacman":
+            return ["vulkan-headers", "vulkan-icd-loader", "vulkan-tools", "shaderc"]
+        if pm == "dnf":
+            return ["vulkan-loader-devel", "vulkan-headers", "glslang", "shaderc"]
+        return ["libvulkan-dev", "vulkan-tools", "shaderc"]
+    return []
+
+
+def _os_release() -> dict:
+    data: dict[str, str] = {}
+    try:
+        text = Path("/etc/os-release").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return data
+    for line in text.splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            key, value = line.split("=", 1)
+            data[key.strip()] = value.strip().strip('"').strip("'")
+    return data
+
+
+def _install_linux_cuda(job, info: dict, entry: dict) -> None:
+    pm = _linux_pm()
+    if pm == "pacman":
+        rc = _pm_install(job, ["cuda"])
+        if rc != 0:
+            raise ToolchainError(f"CUDA 安装失败（退出码 {rc}）")
+        return
+    if pm == "dnf":
+        version = _os_release().get("VERSION_ID", "").split(".")[0]
+        if not version:
+            raise ToolchainError("无法识别 Fedora 版本，请手动安装 CUDA Toolkit")
+        repo_url = (
+            f"https://developer.download.nvidia.com/compute/cuda/repos/fedora{version}/"
+            f"x86_64/cuda-fedora{version}.repo"
+        )
+        rc = _run_privileged(job, ["dnf", "config-manager", "addrepo", f"--from-repofile={repo_url}"])
+        if rc != 0:
+            rc = _run_privileged(job, ["dnf", "config-manager", "--add-repo", repo_url])
+        if rc == 0:
+            rc = _run_privileged(job, ["dnf", "install", "-y", "cuda-toolkit"])
+        if rc != 0:
+            raise ToolchainError("CUDA Toolkit 安装失败，请访问 https://developer.nvidia.com/cuda-downloads")
+        return
+    if pm != "apt-get":
+        raise ToolchainError(
+            "当前 Linux 发行版暂不支持自动安装 CUDA Toolkit，请访问 https://developer.nvidia.com/cuda-downloads"
+        )
+    os_release = _os_release()
+    distro = os_release.get("ID", "")
+    version = os_release.get("VERSION_ID", "")
+    arch = "sbsa" if _arch_name() == "aarch64" else "x86_64"
+    if distro == "ubuntu":
+        repo = f"ubuntu{version.replace('.', '')}"
+    elif distro == "debian":
+        repo = f"debian{version.split('.')[0]}"
+    else:
+        repo = ""
+    repo_ok = False
+    if repo:
+        keyring_url = (
+            f"https://developer.download.nvidia.com/compute/cuda/repos/{repo}/{arch}/"
+            "cuda-keyring_1.1-1_all.deb"
+        )
+        keyring = _downloads_dir() / "cuda-keyring_1.1-1_all.deb"
+        try:
+            job.add_line("配置 NVIDIA 官方 CUDA 软件源…")
+            _download_file(job, keyring_url, keyring, "cuda-keyring")
+            rc = _run_privileged(job, ["dpkg", "-i", str(keyring)])
+            if rc == 0 and _apt_update(job, force=True) == 0:
+                rc = _apt_install(job, ["cuda-toolkit"], update=False)
+                repo_ok = rc == 0
+        except ToolchainError as exc:
+            job.add_line(f"官方 CUDA 软件源配置失败：{exc}")
+    if not repo_ok:
+        job.add_line("尝试安装发行版提供的 nvidia-cuda-toolkit…")
+        rc = _apt_install(job, ["nvidia-cuda-toolkit"])
+        if rc != 0:
+            raise ToolchainError(
+                "CUDA Toolkit 安装失败，请查看日志或访问 https://developer.nvidia.com/cuda-downloads"
+            )
+    else:
+        job.add_line("CUDA Toolkit 安装完成")
+
+
+def _install_linux_vulkan(job, info: dict, entry: dict) -> None:
+    pm = _linux_pm()
+    if pm == "apt-get":
+        rc = _apt_install(job, _linux_packages("vulkan"))
+        if rc != 0:
+            job.add_line("shaderc 包不可用，改为尝试 glslc…")
+            rc = _apt_install(job, ["libvulkan-dev", "vulkan-tools", "glslc"], update=False)
+        if rc != 0:
+            raise ToolchainError("Vulkan SDK 组件安装失败，请查看日志")
+        return
+    if pm in ("pacman", "dnf"):
+        rc = _pm_install(job, _linux_packages("vulkan"))
+        if rc != 0:
+            raise ToolchainError("Vulkan SDK 组件安装失败，请查看日志")
+        return
+    raise ToolchainError(
+        "当前 Linux 发行版暂不支持自动安装 Vulkan SDK，请安装 libvulkan-dev、vulkan-tools、glslc"
+    )
+
+
+def _xcode_ready() -> bool:
+    rc, out = _run_tool(["xcode-select", "-p"], 5)
+    return rc == 0 and bool(out.strip())
+
+
+def _install_xcode_clt(job, info: dict, entry: dict) -> None:
+    if _xcode_ready():
+        return
+    job.add_line("启动 Xcode Command Line Tools 安装（未安装时会弹出系统安装窗口）…")
+    _rc, out = _run_tool(["xcode-select", "--install"], 30)
+    if out.strip():
+        job.add_line(out.strip())
+    if job.cancel_event.is_set():
+        raise Cancelled()
+    if _xcode_ready():
+        return
+    job.add_line("请在系统弹出的窗口中点击「安装」，并等待完成（最长等待 30 分钟）…")
+    deadline = time.time() + 1800
+    while time.time() < deadline:
+        if job.cancel_event.is_set():
+            raise Cancelled()
+        if _xcode_ready():
+            job.add_line("Xcode Command Line Tools 已安装。")
+            return
+        if job.cancel_event.wait(3.0):
+            raise Cancelled()
+    raise ToolchainError("等待 Xcode Command Line Tools 安装超时，请安装完成后在环境页重新检测")
+
+
+# -- orchestration ------------------------------------------------------------
+
+
+def install_components(job, entries: list[dict], info: dict | None = None) -> None:
+    info = info if info is not None else detect.detect()
+    key = _platform_key(info)
+    total = len(entries)
+    job.progress = -1.0
+    for index, entry in enumerate(entries, start=1):
+        component_id = entry["id"]
+        job.add_line("")
+        job.add_line(f"[{index}/{total}] 安装 {entry['label']}…")
+        if component_id == "cmake":
+            _install_cmake(job, info, entry)
+        elif component_id == "git":
+            if key == "windows":
+                _install_git_windows(job, info, entry)
+            elif key == "darwin":
+                _install_xcode_clt(job, info, entry)
+            else:
+                rc = _pm_install(job, _linux_packages("git"))
+                if rc != 0:
+                    raise ToolchainError(f"Git 安装失败（退出码 {rc}）")
+        elif component_id == "compiler":
+            if key == "windows":
+                _install_windows_msvc(job, info, entry)
+            elif key == "darwin":
+                _install_xcode_clt(job, info, entry)
+            else:
+                rc = _pm_install(job, _linux_packages("compiler"))
+                if rc != 0:
+                    raise ToolchainError(f"C/C++ 编译器安装失败（退出码 {rc}）")
+        elif component_id == "cuda":
+            if key == "windows":
+                _install_windows_cuda(job, info, entry)
+            elif key == "linux":
+                _install_linux_cuda(job, info, entry)
+            else:
+                raise ToolchainError(entry.get("install_hint") or "当前平台不支持自动安装 CUDA")
+        elif component_id == "vulkan":
+            if key == "windows":
+                _install_windows_vulkan(job, info, entry)
+            elif key == "linux":
+                _install_linux_vulkan(job, info, entry)
+            else:
+                raise ToolchainError(entry.get("install_hint") or "当前平台不支持自动安装 Vulkan SDK")
+        elif component_id == "rocm":
+            if key == "linux" and _linux_pm() == "pacman":
+                rc = _pm_install(job, ["rocm-hip-sdk"])
+                if rc != 0:
+                    raise ToolchainError(f"ROCm 安装失败（退出码 {rc}）")
+            else:
+                raise ToolchainError(entry.get("install_hint") or "当前平台不支持自动安装 ROCm")
+        else:
+            raise ToolchainError(f"未知组件：{component_id}")
+        job.add_line(f"✓ {entry['label']} 安装步骤完成")
+
+
+def install_and_verify(job, component_ids: list[str], info: dict | None = None) -> dict:
+    """Install the requested missing components and verify via a fresh detection pass."""
+    info = info if info is not None else detect.detect(force=True)
+    entries = _entries_by_id(info)
+    targets: list[dict] = []
+    seen: set[str] = set()
+    for component_id in component_ids:
+        if component_id in seen:
+            continue
+        seen.add(component_id)
+        entry = entries.get(component_id)
+        if entry is None:
+            continue
+        if entry["ok"]:
+            job.add_line(f"{entry['label']} 已安装，跳过。")
+            continue
+        if not entry["installable"]:
+            raise ToolchainError(f"无法自动安装 {entry['label']}：{entry['install_hint']}")
+        targets.append(entry)
+
+    if not targets:
+        return info
+
+    install_components(job, targets, info)
+    job.add_line("")
+    job.add_line("重新检测编译环境…")
+    info2 = detect.detect(force=True)
+    entries2 = _entries_by_id(info2)
+    still_missing: list[dict] = []
+    for target in targets:
+        verified = entries2[target["id"]]
+        if verified["ok"]:
+            job.add_line(f"✓ {verified['label']} 已就绪：{verified['detail']}")
+        else:
+            job.add_line(f"✗ 仍未检测到 {verified['label']}：{verified['detail']}")
+            still_missing.append(verified)
+    if still_missing:
+        labels = "、".join(item["label"] for item in still_missing)
+        raise ToolchainError(f"安装完成但仍未检测到 {labels}。请尝试重启面板后重新检测。")
+    job.progress = 1.0
+    return info2

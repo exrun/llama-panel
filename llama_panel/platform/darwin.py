@@ -48,6 +48,26 @@ class DarwinPlatform(PosixPlatform):
     def lib_env_var(self) -> str:
         return "DYLD_LIBRARY_PATH"
 
+    def _xcode_path(self) -> str:
+        rc, out = run(["xcode-select", "-p"], 5)
+        return first_line(out) if rc == 0 else ""
+
+    def tool_names(self) -> list[str]:
+        names = super().tool_names()
+        if not self._xcode_path():
+            # Without Command Line Tools, /usr/bin/git and /usr/bin/clang are install prompts.
+            shims = {"git", "make", "cc", "c++", "clang", "clang++"}
+            names = [name for name in names if name not in shims]
+        return names
+
+    def tools(self) -> dict:
+        self._prepend_env_path([self.managed_tools_dir() / "cmake" / "bin"])
+        tools = super().tools()
+        for name in ("git", "make", "cc", "c++", "clang", "clang++"):
+            tools.setdefault(name, {"path": "", "version": ""})
+        tools["xcode"] = {"path": self._xcode_path(), "version": ""}
+        return tools
+
     # -- hardware ------------------------------------------------------------
     def memory_total_mib(self) -> int:
         rc, out = run(["sysctl", "-n", "hw.memsize"], 5)

@@ -10,16 +10,17 @@
 
 ## 功能
 
-- **仓库**：注册已有的 llama.cpp git 仓库；获取更新后显示领先 / 落后 / 分叉与未提交修改；支持快进、切换 tag/commit 并锁定、回滚。
-- **构建**：按硬件生成构建配置（ROCm/HIP、Vulkan、CUDA、CPU，macOS 为 Metal），一键「编译并安装」，流式日志、可取消、失败时给出诊断提示。Windows 上自动使用 Visual Studio 生成器、`--config Release` 与探测到的 CUDA 架构。
+- **环境检查**：启动时及「环境」页自动检测 Git、CMake、C/C++ 编译器和 GPU 工具链。缺失项会显示下载大小与「安装」按钮，一键自动下载安装，无需手敲命令。
+- **仓库**：点击「下载官方仓库」自动浅克隆最新 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) 到 `~/llama.cpp` 并添加到面板；也可以注册已有 git 仓库。获取更新后显示领先 / 落后 / 分叉与未提交修改；支持快进、切换 tag/commit 并锁定、回滚。
+- **构建**：按硬件生成构建配置（ROCm/HIP、Vulkan、CUDA、CPU，macOS 为 Metal），一键「编译并安装」，流式日志、可取消、失败时给出诊断提示。若缺少编译工具（Git、CMake、MSVC Build Tools、CUDA Toolkit、Vulkan SDK 等），会先提示确认并自动安装，安装完成后自动继续编译。Windows 上自动使用 Visual Studio 生成器、`--config Release` 与探测到的 CUDA 架构。
 - **版本**：每次构建安装为独立版本目录（`bin/` + 动态库），也可以导入现成的二进制目录（例如下载的 Vulkan 预编译包）。
 - **模型**：添加多个模型目录（LM Studio、Hugging Face 缓存或普通目录）；扫描 `.gguf`，读取元数据与张量表（量化、架构、上下文、层数、分片、mmproj、MTP 头、DFlash 草稿），并按预设估算显存/内存占用。
 - **预设**：版本 + 模型 + 运行参数一起保存，实时预览命令。自动识别模型支持的投机解码器（MTP / DFlash），只显示对应参数。
 - **运行**：面板内启动/停止 `llama-server`，实时日志，`/health` 就绪检测，一键打开内置 Web UI；停止后可直接「重新启动」。
 
-| 仓库 | 模型 | 运行 |
+| 仓库 | 环境 | 运行 |
 |---|---|---|
-| ![仓库页](docs/screenshots/repos.png) | ![模型页](docs/screenshots/models.png) | ![运行页](docs/screenshots/run.png) |
+| ![仓库页](docs/screenshots/repos.png) | ![环境页](docs/screenshots/environment.png) | ![运行页](docs/screenshots/run.png) |
 
 ## 平台支持
 
@@ -29,7 +30,7 @@
 | Windows 10/11 x64 | **支持**：便携 `.zip` 与 Inno Setup 安装器（自包含，无需安装 Python） |
 | macOS（Intel / Apple Silicon） | 尚未打包：使用同一套 Qt UI，服务层已有 `darwin` 适配器与 Metal 构建配置 |
 
-预编译包自带 Python 与 Qt，无需额外安装运行时。只有从源码构建 llama.cpp 时才需要：`git`、`cmake`、C/C++ 编译器（Windows 为 MSVC Build Tools），以及对应后端的 SDK：Vulkan 需要 `glslc` + Vulkan SDK/头文件，HIP 需要 ROCm，CUDA 需要 CUDA Toolkit。
+预编译包自带 Python 与 Qt，无需额外安装运行时。从源码构建 llama.cpp 所需的工具（`git`、`cmake`、C/C++ 编译器、CUDA Toolkit、Vulkan SDK、Xcode Command Line Tools 等）可以直接在面板的「环境」页安装，或在编译提示缺失时自动安装；需要管理员权限时会弹出系统授权窗口（Windows UAC、Linux polkit/`pkexec` 或 `sudo`、macOS 安装提示）。
 
 从源码运行需要 Python ≥ 3.10 与 `PySide6-Essentials`（`pip install PySide6-Essentials`）。
 
@@ -77,11 +78,27 @@ make run            # 或 make install（安装到 ~/.local）/ make uninstall
 
 ## 使用
 
-1. **仓库** → 「添加仓库」→ 选择 llama.cpp 仓库目录，面板会按检测到的后端自动创建构建配置。
-2. 在某个构建配置上点「编译并安装」，产物会出现在 **版本** 页。
-3. **模型** → 「添加模型来源」→ 选择含 `.gguf` 的目录并扫描（元数据、分片、mmproj、配对的 DFlash / MTP 草稿）。
-4. **预设** → 「新建预设」→ 选择版本、模型和参数；投机解码区域会随所选模型变化。
-5. **运行** → 「启动」，`/health` 就绪后可打开 Web UI；停止后点「重新启动」再次拉起同一预设。
+1. **仓库** → 「下载官方仓库」→ 确认后自动浅克隆最新 `llama.cpp` 到 `~/llama.cpp` 并添加到面板，同时按检测到的后端生成构建配置；若缺少 Git 会先提示自动安装。已有仓库仍可用「添加仓库」。
+2. 在某个构建配置上点「编译并安装」。如果缺少 Git / CMake / MSVC Build Tools / CUDA Toolkit / Vulkan SDK，面板会列出缺失项与下载大小，确认后自动下载安装，安装完成自动继续编译，产物会出现在 **版本** 页。
+3. **环境**：随时查看硬件与所有工具链状态（Git、CMake、编译器、CUDA、Vulkan、ROCm），可单独安装缺失项或「一键安装缺失的基础工具」；在面板外安装了工具后点「重新检测」即可。面板启动时会检查环境：缺少基础工具时提示打开环境页，检测到 GPU 但缺少对应后端工具时也会提示（可勾选以后不再提示）。
+4. **模型** → 「添加模型来源」→ 选择含 `.gguf` 的目录并扫描（元数据、分片、mmproj、配对的 DFlash / MTP 草稿）。
+5. **预设** → 「新建预设」→ 选择版本、模型和参数；投机解码区域会随所选模型变化。
+6. **运行** → 「启动」，`/health` 就绪后可打开 Web UI；停止后点「重新启动」再次拉起同一预设。
+
+### 自动安装工具链
+
+| 工具 | Windows | Linux | macOS |
+|---|---|---|---|
+| Git | 下载便携版 MinGit 到面板数据目录（无需管理员） | `apt-get` / `dnf` / `pacman` / `zypper` | Xcode Command Line Tools |
+| CMake | GitHub 官方便携版 zip（无需管理员） | GitHub 官方便携版 tar.gz（无需管理员） | GitHub 官方 universal 包（无需管理员） |
+| C/C++ 编译器 | Visual Studio 2022 Build Tools（VCTools 工作负载 + Windows SDK，UAC） | `build-essential` / `base-devel` / `gcc gcc-c++ make` | Xcode Command Line Tools |
+| CUDA Toolkit | `winget` 包 `Nvidia.CUDA`（UAC） | Ubuntu/Debian 配置 NVIDIA CUDA 官方源（失败回退发行版 `nvidia-cuda-toolkit`），Arch 安装 `cuda`，Fedora 配置官方源 | — |
+| Vulkan SDK | `winget` 包 `KhronosGroup.VulkanSDK`（UAC） | apt 安装 `libvulkan-dev vulkan-tools shaderc/glslc`，pacman 安装 `vulkan-* shaderc` | 手动安装（macOS 原生用 Metal） |
+| ROCm / HIP | 手动安装 HIP SDK | Arch `rocm-hip-sdk`；其它发行版手动 | — |
+
+自动安装的工具会放在系统标准位置或面板数据目录的 `tools/` 下，下载包缓存在 `cache/downloads/`。面板会自动刷新 Windows 注册表 PATH 与常见安装目录，因此即使用 `winget install cmake` 安装时面板已经打开，也会在重新检测或点击编译时识别到。
+
+安装前会显示预估大小：CMake 约 60 MB、MinGit 约 50 MB、Vulkan SDK 约 1–2 GB、CUDA 约 3–4 GB、MSVC Build Tools 约 4–8 GB。安装需要联网；取消管理员授权会安全中止。
 
 ## 数据位置
 
@@ -164,7 +181,7 @@ LLAMA_PANEL_STATE_DIR=/tmp/lp/state LLAMA_PANEL_CACHE_DIR=/tmp/lp/cache make run
 ## 路线图
 
 - **v0.1**：Linux GTK 版本（仍可通过 `v0.1.0` tag 获取）。
-- **v0.2**（当前）：Qt 6（PySide6）统一 UI；Windows 便携 zip + Inno Setup 安装器；Windows 服务层补齐（无控制台弹窗、Job Object、UTF-8 管道、MSVC/CUDA 构建）；CI 增加 offscreen UI 测试。
+- **v0.2**（当前）：Qt 6（PySide6）统一 UI；Windows 便携 zip + Inno Setup 安装器；Windows 服务层补齐（无控制台弹窗、Job Object、UTF-8 管道、MSVC/CUDA 构建）；启动环境检查 + Windows/Linux/macOS 工具链自动安装；一键下载官方 llama.cpp 仓库；CI 增加 offscreen UI 测试。
 - 后续：macOS 打包（同一套 Qt UI）、界面国际化（中/英）、代码签名、更多构建选项。
 
 ## 许可证

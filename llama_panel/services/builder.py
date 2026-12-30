@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from ..platform import current as current_platform
-from . import config, detect, gitrepo, installs
+from . import config, detect, gitrepo, installs, toolchain
 from .tasks import Job, run_command
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -52,10 +52,9 @@ def _default_generator(info: dict) -> str:
     key = platform_key(info)
     if key == "windows":
         # Ninja needs cl.exe in PATH (only true inside a VS developer prompt), so a GUI app
-        # should default to the Visual Studio generator whenever VS / Build Tools is installed.
-        if tools.get("vswhere", {}).get("path"):
-            return "Visual Studio 17 2022"
-        if tools.get("ninja", {}).get("path"):
+        # should default to the Visual Studio generator; it works as soon as our MSVC Build
+        # Tools installer finishes and CMake locates VS via vswhere.
+        if tools.get("ninja", {}).get("path") and tools.get("cl", {}).get("path"):
             return "Ninja"
         return "Visual Studio 17 2022"
     if tools.get("ninja", {}).get("path"):
@@ -92,13 +91,36 @@ def make_profile(repo: dict, backend: str, arch: str, info: dict) -> dict:
 def default_profiles(repo: dict, info: dict) -> list[dict]:
     profiles = []
     arch = detect.amd_arch(info)
-    if arch and info["rocm"]["installed"] and backend_supported("hip", info):
+    rocm = info.get("rocm") or {}
+    if arch and rocm.get("installed") and backend_supported("hip", info):
         profiles.append(make_profile(repo, "hip", arch, info))
-    if info["vulkan"]["available"] and backend_supported("vulkan", info):
-        profiles.append(make_profile(repo, "vulkan", "", info))
     cuda = info.get("cuda") or {}
-    if cuda.get("installed") and backend_supported("cuda", info):
-        profiles.append(make_profile(repo, "cuda", cuda.get("arch", ""), info))
+    gpus = info.get("gpus") or []
+    has_nvidia = any(gpu.get("vendor") == "nvidia" for gpu in gpus)
+    gpu_backend_added = False
+    # Offer a CUDA profile whenever an NVIDIA GPU is present, even before nvcc is installed:
+    # clicking "Build & Install" then prompts to install the CUDA Toolkit automatically.
+    if backend_supported("cuda", info) and (cuda.get("installed") or has_nvidia):
+        cuda_arch = cuda.get("arch") or next(
+            (gpu.get("arch", "") for gpu in gpus if gpu.get("vendor") == "nvidia" and gpu.get("arch")),
+            "",
+        )
+        profiles.append(make_profile(repo, "cuda", cuda_arch, info))
+        gpu_backend_added = True
+    vulkan = info.get("vulkan") or {}
+    if vulkan.get("available") and backend_supported("vulkan", info):
+        profiles.append(make_profile(repo, "vulkan", "", info))
+        gpu_backend_added = True
+    elif (
+        not gpu_backend_added
+        and gpus
+        and platform_key(info) != "darwin"
+        and backend_supported("vulkan", info)
+    ):
+        # Non-NVIDIA (or NVIDIA without CUDA support) GPU: offer Vulkan; build will prompt to
+        # install the Vulkan SDK / glslc. macOS uses Metal, not Vulkan, by default.
+        profiles.append(make_profile(repo, "vulkan", "", info))
+        gpu_backend_added = True
     if platform_key(info) == "darwin" and backend_supported("metal", info):
         profiles.append(make_profile(repo, "metal", "", info))
     profiles.append(make_profile(repo, "cpu", "", info))
@@ -141,32 +163,24 @@ def resolve_vars(profile: dict, info: dict) -> dict:
 
 def preflight(profile: dict, repo: dict, info: dict) -> list[dict]:
     items: list[dict] = []
-    tools = info["tools"]
+    tools = info.get("tools") or {}
     key = platform_key(info)
-    install_cmd = {
-        "linux": "sudo apt install",
-        "darwin": "brew install",
-        "windows": "winget install",
-    }.get(key, "install")
     add = lambda level, text, hint="": items.append(  # noqa: E731
         {"level": level, "text": text, "hint": hint}
     )
 
-    if not tools["cmake"]["path"]:
-        add("error", "找不到 cmake", f"{install_cmd} cmake")
-    if not tools["git"]["path"]:
-        add("error", "找不到 git", f"{install_cmd} git")
+    for entry in toolchain.missing_for_profile(profile, info):
+        if entry["installable"]:
+            hint = "点击「编译并安装」时会提示自动安装，也可以在「环境」页安装"
+        else:
+            hint = entry["install_hint"] or entry["detail"]
+        add("error", f"缺少 {entry['label']}", hint)
+
     if not Path(repo["path"]).is_dir():
         add("error", f"仓库目录不存在：{repo['path']}")
     if key == "windows":
         generator = str(profile.get("generator") or "")
-        if generator.startswith("Visual Studio") and not tools.get("vswhere", {}).get("path"):
-            add(
-                "warn",
-                "找不到 Visual Studio / Build Tools",
-                "winget install Microsoft.VisualStudio.2022.BuildTools（勾选 C++ 生成工具）",
-            )
-        if generator == "Ninja" and not tools.get("cl", {}).get("path"):
+        if generator == "Ninja" and not (tools.get("cl") or {}).get("path"):
             add(
                 "warn",
                 "Ninja 生成器需要 cl.exe 在 PATH 中",
@@ -180,33 +194,20 @@ def preflight(profile: dict, repo: dict, info: dict) -> list[dict]:
         add("error", f"{backend_info.get('label', backend)} 后端不支持当前系统（{key}）")
 
     if backend == "hip":
-        rocm = info["rocm"]
-        if not rocm["installed"]:
-            add("error", "未检测到 ROCm / hipcc", "安装 ROCm，或换用 Vulkan / CPU 构建")
+        rocm = info.get("rocm") or {}
         if not profile.get("arch"):
             add("error", "HIP 构建需要指定 gfx 架构", "例如 gfx1030 / gfx1100")
-        if rocm["installed"] and not rocm["clang"]:
+        if rocm.get("installed") and not rocm.get("clang"):
             add("warn", "找不到 ROCm 的 clang++", "将依赖 CMake 自行探测 HIP 编译器")
-        if key == "linux" and rocm["installed"] and not rocm["kfd"]:
+        if key == "linux" and rocm.get("installed") and not rocm.get("kfd"):
             add("warn", "/dev/kfd 不存在，运行期可能无法使用 GPU", "确认 amdgpu 内核驱动已加载")
-    elif backend == "vulkan":
-        vulkan = info["vulkan"]
-        if not vulkan["loader"]:
-            add("error", "找不到 Vulkan loader", f"{install_cmd} libvulkan1 或安装 Vulkan Runtime")
-        if not vulkan["headers"]:
-            add("error", "缺少 Vulkan 头文件", f"{install_cmd} libvulkan-dev 或安装 Vulkan SDK")
-        if not vulkan["glslc"]:
-            add("error", "找不到 glslc", f"{install_cmd} glslc 或安装 Vulkan SDK")
-    elif backend == "cuda":
-        cuda = info.get("cuda") or {}
-        if not cuda.get("installed"):
-            add("error", "未检测到 CUDA 工具链（nvcc）", "安装 CUDA Toolkit，或换用 Vulkan / CPU 构建")
     elif backend == "metal":
         if key != "darwin":
             add("error", "Metal 后端只支持 macOS", "请改用当前系统对应的后端")
 
-    if info["disk_free_gib"] < 3:
-        add("error", f"磁盘可用空间只有 {info['disk_free_gib']} GiB", "至少留 3 GiB")
+    disk_free = info.get("disk_free_gib", 100)
+    if disk_free < 3:
+        add("error", f"磁盘可用空间只有 {disk_free} GiB", "至少留 3 GiB")
 
     build_dir = Path(profile.get("build_dir", ""))
     try:

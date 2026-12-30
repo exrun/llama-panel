@@ -98,3 +98,32 @@ def test_log_and_branches(sandbox):
     work, _origin, _pusher = sandbox
     assert "main" in gitrepo.branches(str(work))
     assert gitrepo.log(str(work), "", 5)
+
+
+def test_clone_path_and_command(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    assert gitrepo.default_clone_path(home) == home / "llama.cpp"
+    (home / "llama.cpp").mkdir()
+    assert gitrepo.default_clone_path(home) == home / "llama.cpp"
+    (home / "llama.cpp" / "file.txt").write_text("x", encoding="utf-8")
+    assert gitrepo.default_clone_path(home) == home / "llama.cpp-2"
+    cmd = gitrepo.clone_command(gitrepo.OFFICIAL_REPO_URL, "/tmp/x", depth=1)
+    assert cmd[:3] == ["git", "clone", "--depth"]
+    assert cmd[-1] == "/tmp/x"
+    assert "--progress" in cmd
+
+
+def test_shallow_clone_detection_and_fetch(sandbox, tmp_path):
+    _work, origin, _pusher = sandbox
+    dest = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "-q", "--depth", "1", f"file://{origin}", str(dest)],
+        check=True,
+    )
+    assert gitrepo.is_shallow(dest) is True
+    ok, out = gitrepo.fetch(str(dest), "origin", "main")
+    assert ok, out
+    state = gitrepo.state(str(dest), "origin", "main")
+    assert state["behind"] == 0
+    assert gitrepo.is_shallow(str(dest)) is True
