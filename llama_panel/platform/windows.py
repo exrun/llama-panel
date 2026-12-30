@@ -14,7 +14,7 @@ import subprocess
 import threading
 from pathlib import Path
 
-from .base import Platform, first_line, run
+from .base import Platform, _list_dir_safe, first_line, is_dir_safe, is_file_safe, run
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -308,15 +308,16 @@ class WindowsPlatform(Platform):
             local / "Programs" / "Git" / "cmd",
         ]
         cuda_root = program_files / "NVIDIA GPU Computing Toolkit" / "CUDA"
-        if cuda_root.is_dir():
-            for child in sorted(cuda_root.glob("v*"), reverse=True):
-                extra.append(child / "bin")
+        if is_dir_safe(cuda_root):
+            for child in sorted(_list_dir_safe(cuda_root), reverse=True):
+                if child.name.startswith("v"):
+                    extra.append(child / "bin")
         vulkan_root = program_files / "VulkanSDK"
-        if vulkan_root.is_dir():
-            for child in sorted(vulkan_root.iterdir(), reverse=True):
+        if is_dir_safe(vulkan_root):
+            for child in sorted(_list_dir_safe(vulkan_root), reverse=True):
                 extra.append(child / "Bin")
         current = os.environ.get("PATH", "")
-        parts = [str(p) for p in extra]
+        parts = [str(p) for p in extra if is_dir_safe(p)]
         parts.extend(self._registry_path_entries())
         parts.extend(current.split(os.pathsep))
         merged: list[str] = []
@@ -325,7 +326,7 @@ class WindowsPlatform(Platform):
             if not part:
                 continue
             key = os.path.normcase(part.rstrip("\\/"))
-            if key in seen or not Path(part).is_dir():
+            if key in seen:
                 continue
             seen.add(key)
             merged.append(part)
@@ -339,7 +340,7 @@ class WindowsPlatform(Platform):
         ]
         for root in roots:
             candidate = root / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
-            if candidate.is_file():
+            if is_file_safe(candidate):
                 return str(candidate)
         return ""
 
@@ -361,9 +362,12 @@ class WindowsPlatform(Platform):
             20,
         )
         install_path = first_line(out) if rc == 0 else ""
-        if not install_path or not Path(install_path).is_dir():
+        if not install_path or not is_dir_safe(install_path):
             return info
-        candidates = sorted(Path(install_path).glob("VC/Tools/MSVC/*/bin/Hostx64/x64/cl.exe"))
+        try:
+            candidates = sorted(Path(install_path).glob("VC/Tools/MSVC/*/bin/Hostx64/x64/cl.exe"))
+        except OSError:
+            candidates = []
         info["install_path"] = install_path
         if candidates:
             cl = candidates[-1]
@@ -394,11 +398,12 @@ class WindowsPlatform(Platform):
                 candidates.append(str(Path(value) / "bin" / "nvcc.exe"))
         program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
         cuda_root = program_files / "NVIDIA GPU Computing Toolkit" / "CUDA"
-        if cuda_root.is_dir():
-            for child in sorted(cuda_root.glob("v*"), reverse=True):
-                candidates.append(str(child / "bin" / "nvcc.exe"))
+        if is_dir_safe(cuda_root):
+            for child in sorted(_list_dir_safe(cuda_root), reverse=True):
+                if child.name.startswith("v"):
+                    candidates.append(str(child / "bin" / "nvcc.exe"))
         if not nvcc:
-            nvcc = next((candidate for candidate in candidates if Path(candidate).is_file()), "")
+            nvcc = next((candidate for candidate in candidates if is_file_safe(candidate)), "")
         arch = ""
         for gpu in self.nvidia_gpus():
             if gpu.get("arch"):
@@ -408,7 +413,7 @@ class WindowsPlatform(Platform):
             return {"installed": False, "nvcc": "", "version": "", "arch": arch}
         root = Path(nvcc).parent.parent
         self._prepend_env_path([Path(nvcc).parent])
-        if not os.environ.get("CUDA_PATH") or not Path(os.environ["CUDA_PATH"]).is_dir():
+        if not os.environ.get("CUDA_PATH") or not is_dir_safe(os.environ["CUDA_PATH"]):
             os.environ["CUDA_PATH"] = str(root)
         rc, out = run([nvcc, "--version"], 10)
         version = ""
@@ -431,15 +436,15 @@ class WindowsPlatform(Platform):
         program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
         sdk_dir: Path | None = None
         env_sdk = os.environ.get("VULKAN_SDK", "")
-        if env_sdk and Path(env_sdk).is_dir():
+        if env_sdk and is_dir_safe(env_sdk):
             sdk_dir = Path(env_sdk)
         if sdk_dir is None:
             vulkan_root = program_files / "VulkanSDK"
-            if vulkan_root.is_dir():
-                for child in sorted(vulkan_root.iterdir(), reverse=True):
-                    if (child / "Include" / "vulkan" / "vulkan.h").exists() or (
+            if is_dir_safe(vulkan_root):
+                for child in sorted(_list_dir_safe(vulkan_root), reverse=True):
+                    if is_file_safe(child / "Include" / "vulkan" / "vulkan.h") or is_file_safe(
                         child / "Bin" / "glslc.exe"
-                    ).exists():
+                    ):
                         sdk_dir = child
                         break
         if sdk_dir is not None:
@@ -448,16 +453,17 @@ class WindowsPlatform(Platform):
         glslc = ""
         if sdk_dir is not None:
             candidate = sdk_dir / "Bin" / "glslc.exe"
-            if candidate.is_file():
+            if is_file_safe(candidate):
                 glslc = str(candidate)
         if not glslc:
             glslc = shutil.which("glslc") or ""
         loader = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "vulkan-1.dll"
-        headers = bool(sdk_dir is not None and (sdk_dir / "Include" / "vulkan" / "vulkan.h").exists())
+        loader_ok = is_file_safe(loader)
+        headers = bool(sdk_dir is not None and is_file_safe(sdk_dir / "Include" / "vulkan" / "vulkan.h"))
         return {
-            "available": bool(glslc and loader.exists() and headers),
+            "available": bool(glslc and loader_ok and headers),
             "icds": [],
-            "loader": loader.exists(),
+            "loader": loader_ok,
             "headers": headers,
             "glslc": glslc,
             "sdk": str(sdk_dir) if sdk_dir is not None else "",

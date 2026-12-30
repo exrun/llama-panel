@@ -87,6 +87,32 @@ def test_windows_refresh_path_includes_managed_tools_and_registry_dirs(clean_dir
     assert str(extra_dir) in parts
 
 
+def test_windows_path_refresh_ignores_untrusted_mount_points(clean_dir_env, tmp_path, monkeypatch):
+    _set_home(monkeypatch, tmp_path)
+    clean_dir_env.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    untrusted = str(tmp_path / "nvm" / ".nodejs")
+    clean_dir_env.setenv("PATH", os.pathsep.join([untrusted, str(tmp_path)]))
+    real_isdir = os.path.isdir
+
+    def fake_isdir(path):
+        if "nvm" in str(path):
+            raise OSError(22, "WinError 448: untrusted mount point", str(path))
+        return real_isdir(path)
+
+    monkeypatch.setattr(base.os.path, "isdir", fake_isdir)
+    platform = WindowsPlatform()
+    assert base.is_dir_safe(untrusted) is False
+    assert base.is_file_safe(untrusted) is False
+    platform._prepend_env_path([untrusted])
+    platform._refresh_environment_path()
+    parts = os.environ["PATH"].split(os.pathsep)
+    assert untrusted in parts  # existing PATH entries are preserved, not stat'ed
+    monkeypatch.setattr(platform, "nvidia_gpus", lambda: [])
+    assert platform.cuda()["installed"] is False
+    tools = platform.tools()
+    assert "msvc" in tools and "vswhere" in tools
+
+
 def test_windows_probe_msvc_finds_cl(monkeypatch, tmp_path):
     install = tmp_path / "VS"
     cl = install / "VC" / "Tools" / "MSVC" / "14.44.35207" / "bin" / "Hostx64" / "x64" / "cl.exe"

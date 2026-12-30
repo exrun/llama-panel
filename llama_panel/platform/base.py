@@ -43,6 +43,32 @@ def first_line(text: str) -> str:
     return text.splitlines()[0].strip() if text else ""
 
 
+def is_dir_safe(path) -> bool:
+    """Path.is_dir() that never raises.
+
+    On Windows, PATH or environment entries can point at reparse points / untrusted mount
+    points (e.g. nvm's `.nodejs` directory); Path.is_dir() raises OSError WinError 448 there.
+    """
+    try:
+        return os.path.isdir(os.fspath(path))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def is_file_safe(path) -> bool:
+    try:
+        return os.path.isfile(os.fspath(path))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _list_dir_safe(path: Path) -> list[Path]:
+    try:
+        return list(path.iterdir())
+    except OSError:
+        return []
+
+
 def tool_version(path: str, args: list[str]) -> str:
     if not path:
         return ""
@@ -116,7 +142,7 @@ class Platform:
                 continue
             text = str(directory)
             key = os.path.normcase(text)
-            if Path(text).is_dir() and key not in existing:
+            if key not in existing and is_dir_safe(text):
                 existing.add(key)
                 new_parts.append(text)
         if new_parts:
@@ -251,14 +277,14 @@ class Platform:
             libdir = out.strip().splitlines()[0].strip()
             for name in (f"clang++{suffix}", f"clang{suffix}"):
                 candidate = Path(libdir) / "llvm" / "bin" / name
-                if candidate.exists():
+                if is_file_safe(candidate):
                     clang = str(candidate)
                     break
         if not clang and root:
             for pattern in ("lib/llvm/bin", "llvm/bin", "bin"):
                 for name in (f"clang++{suffix}", f"clang{suffix}"):
                     candidate = Path(root) / pattern / name
-                    if candidate.exists():
+                    if is_file_safe(candidate):
                         clang = str(candidate)
                         break
                 if clang:
@@ -296,7 +322,7 @@ class Platform:
         candidates.append("/usr/local/cuda/bin/nvcc")
         candidates.extend(sorted(glob.glob("/usr/local/cuda-*/bin/nvcc"), reverse=True))
         for candidate in candidates:
-            if Path(candidate).is_file():
+            if is_file_safe(candidate):
                 return candidate
         return ""
 

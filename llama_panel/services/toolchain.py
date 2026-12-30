@@ -20,6 +20,7 @@ import zipfile
 from pathlib import Path
 
 from ..platform import current as current_platform
+from ..platform.base import is_file_safe
 from ..platform.base import run as _run_tool
 from . import detect
 from .tasks import Cancelled, capture, run_command
@@ -94,7 +95,7 @@ def _winget_path() -> str:
     local = os.environ.get("LOCALAPPDATA")
     if local:
         candidate = Path(local) / "Microsoft" / "WindowsApps" / "winget.exe"
-        if candidate.is_file():
+        if is_file_safe(candidate):
             return str(candidate)
     return ""
 

@@ -7,7 +7,7 @@ import re
 import shutil
 from pathlib import Path
 
-from .base import PosixPlatform, run
+from .base import PosixPlatform, is_file_safe, run
 
 
 class LinuxPlatform(PosixPlatform):
@@ -161,7 +161,7 @@ class LinuxPlatform(PosixPlatform):
         glslc = shutil.which("glslc") or ""
         if not glslc:
             for candidate in ("/usr/bin/glslc", "/usr/local/bin/glslc"):
-                if Path(candidate).is_file():
+                if is_file_safe(candidate):
                     glslc = candidate
                     break
         headers = Path("/usr/include/vulkan/vulkan.h").exists()
