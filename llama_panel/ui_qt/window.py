@@ -1,0 +1,426 @@
+"""Main window for the Qt UI."""
+
+from __future__ import annotations
+
+import queue
+import time
+
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QMainWindow,
+    QMenu,
+    QProgressBar,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..services import config, detect, runtime
+from ..services import installs as installs_service
+from ..services import models as models_service
+from ..services import presets as presets_service
+from ..services.tasks import TaskCenter
+from . import dialogs, widgets
+from .installs import InstallsPage
+from .models import ModelsPage
+from .presets import PresetsPage
+from .repos import ReposPage
+from .run import RunPage
+
+PAGE_ORDER = ["installs", "repos", "models", "presets", "run"]
+PAGE_TITLES = {
+    "installs": "版本",
+    "repos": "仓库",
+    "models": "模型",
+    "presets": "预设",
+    "run": "运行",
+}
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, app, cfg: config.Config, info: dict):
+        super().__init__()
+        self.app = app
+        self.cfg = cfg
+        self.info = info
+        self.server: runtime.Server | None = None
+        self.server_preset: dict | None = None
+        self.tasks = TaskCenter()
+        self._run_events: queue.Queue = queue.Queue()
+        self._last_server_state: str | None = None
+        self._seen_jobs: set[int] = set()
+        self._banner_job = None
+        self._toast_token = 0
+
+        self.setWindowTitle("llama.cpp 面板")
+        self.resize(1220, 800)
+        self.setMinimumSize(1000, 660)
+
+        central = QWidget()
+        central.setObjectName("mainRoot")
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        self.setCentralWidget(central)
+
+        # header bar
+        header = QWidget()
+        header.setObjectName("headerBar")
+        head_layout = QHBoxLayout(header)
+        head_layout.setContentsMargins(14, 8, 10, 8)
+        head_layout.setSpacing(8)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(0)
+        title = QLabel("llama.cpp 面板")
+        title.setObjectName("rowTitle")
+        title.setStyleSheet("font-size: 15px;")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.subtitle_label = widgets.dim(self._subtitle())
+        self.subtitle_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title_box.addWidget(title)
+        title_box.addWidget(self.subtitle_label)
+        head_layout.addStretch(1)
+        head_layout.addLayout(title_box)
+        head_layout.addStretch(1)
+        menu = QMenu(self)
+        action_redetect = menu.addAction("重新检测硬件")
+        action_redetect.triggered.connect(self._redetect)
+        action_config = menu.addAction("打开配置目录")
+        action_config.triggered.connect(self._open_config)
+        menu.addSeparator()
+        action_about = menu.addAction("关于")
+        action_about.triggered.connect(lambda: dialogs.about_dialog(self))
+        menu_button = widgets.button("≡", "menu", tooltip="菜单")
+        menu_button.setMenu(menu)
+        head_layout.addWidget(menu_button)
+        root.addWidget(header)
+
+        # body: sidebar + pages
+        body = QWidget()
+        body_layout = QHBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+        self.sidebar = QListWidget()
+        self.sidebar.setObjectName("sidebar")
+        self.sidebar.setFixedWidth(200)
+        self.stack = QStackedWidget()
+        for index, key in enumerate(PAGE_ORDER):
+            item = self.sidebar.addItem(PAGE_TITLES[key])
+            del item
+            item_widget = self.sidebar.item(index)
+            item_widget.setSizeHint(item_widget.sizeHint())
+        body_layout.addWidget(self.sidebar)
+        self.vline = QWidget()
+        self.vline.setObjectName("vline")
+        body_layout.addWidget(self.vline)
+        body_layout.addWidget(self.stack, 1)
+        root.addWidget(body, 1)
+
+        # pages (must be created after server attributes exist)
+        self.pages: dict[str, QWidget] = {}
+        factories = {
+            "installs": InstallsPage,
+            "repos": ReposPage,
+            "models": ModelsPage,
+            "presets": PresetsPage,
+            "run": RunPage,
+        }
+        for key in PAGE_ORDER:
+            page = factories[key](self)
+            self.pages[key] = page
+            self.stack.addWidget(page)
+        self.sidebar.currentRowChanged.connect(self.stack.setCurrentIndex)
+
+        # task banner
+        self.banner = QWidget()
+        self.banner.setObjectName("banner")
+        banner_layout = QHBoxLayout(self.banner)
+        banner_layout.setContentsMargins(14, 8, 14, 8)
+        banner_layout.setSpacing(10)
+        self.banner_label = QLabel("")
+        self.banner_label.setSizePolicy(
+            self.banner_label.sizePolicy().horizontalPolicy().Expanding,
+            self.banner_label.sizePolicy().verticalPolicy(),
+        )
+        banner_layout.addWidget(self.banner_label, 1)
+        self.banner_progress = QProgressBar()
+        self.banner_progress.setFixedWidth(220)
+        self.banner_progress.setFixedHeight(8)
+        self.banner_progress.setTextVisible(False)
+        banner_layout.addWidget(self.banner_progress, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.banner_log = widgets.button("日志", "flat", self._show_task_log)
+        banner_layout.addWidget(self.banner_log)
+        self.banner_cancel = widgets.button("取消", "flat", self.tasks.cancel)
+        banner_layout.addWidget(self.banner_cancel)
+        self.banner.setVisible(False)
+        root.addWidget(self.banner)
+
+        # floating toast
+        self.toast_label = QLabel("", self)
+        self.toast_label.setObjectName("toast")
+        self.toast_label.setVisible(False)
+        self.toast_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        last_preset = self.cfg.settings.get("last_preset")
+        if last_preset and self.cfg.get("presets", last_preset):
+            presets_page = self.pages["presets"]
+            presets_page.current_id = last_preset
+            presets_page.refresh()
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(150)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+
+        if any(source.get("enabled", True) for source in self.cfg.sources) and models_service.index_stale():
+            QTimer.singleShot(700, self._auto_rescan_models)
+
+    # -- basics -------------------------------------------------------------
+    def _subtitle(self) -> str:
+        info = self.info or {}
+        parts = []
+        gpu = next((g for g in info.get("gpus", []) if g.get("arch")), None)
+        if gpu:
+            parts.append(gpu["arch"])
+        rocm = (info.get("rocm") or {}).get("version")
+        if rocm:
+            parts.append(f"ROCm {rocm}")
+        if (info.get("vulkan") or {}).get("available"):
+            parts.append("Vulkan")
+        if info.get("platform") == "darwin" and info.get("gpus"):
+            parts.append("Metal")
+        return " · ".join(parts) or "未检测到加速设备"
+
+    def toast(self, text: str) -> None:
+        self._toast_token += 1
+        token = self._toast_token
+        self.toast_label.setText(text)
+        self.toast_label.adjustSize()
+        self._center_toast()
+        self.toast_label.setVisible(True)
+        self.toast_label.raise_()
+        QTimer.singleShot(3000, lambda: self._hide_toast(token))
+
+    def _hide_toast(self, token: int) -> None:
+        if token == self._toast_token:
+            self.toast_label.setVisible(False)
+
+    def _center_toast(self) -> None:
+        x = max(10, (self.width() - self.toast_label.width()) // 2)
+        y = max(10, self.height() - self.toast_label.height() - 56)
+        self.toast_label.move(x, y)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.toast_label.isVisible():
+            self._center_toast()
+
+    def show_page(self, name: str) -> None:
+        if name in PAGE_ORDER:
+            self.sidebar.setCurrentRow(PAGE_ORDER.index(name))
+
+    def refresh_pages(self) -> None:
+        for page in self.pages.values():
+            page.refresh()
+
+    # -- menu actions -------------------------------------------------------
+    def _redetect(self) -> None:
+        self.info = detect.detect(force=True)
+        self.subtitle_label.setText(self._subtitle())
+        self.toast("已重新检测：" + self._subtitle())
+
+    def _open_config(self) -> None:
+        path = config.config_dir()
+        path.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    # -- tasks --------------------------------------------------------------
+    def _tick(self) -> None:
+        self._drain_run_events()
+        self._sync_tasks()
+        self.pages["run"].update_uptime()
+
+    def _sync_tasks(self) -> None:
+        job = self.tasks.current
+        if job is None and self.tasks.history:
+            last = self.tasks.history[-1]
+            if time.time() - last.ended_at < 8:
+                job = last
+        if job is None:
+            if self.banner.isVisible():
+                self.banner.setVisible(False)
+        else:
+            self._banner_job = job
+            if not self.banner.isVisible():
+                self.banner.setVisible(True)
+            running = job.status == "running" or job.status == "queued"
+            text = job.title
+            if running and job.progress >= 0:
+                text = f"{job.title} · {job.progress * 100:.0f}%"
+            elif job.status == "ok":
+                text = f"完成 · {job.title}"
+            elif job.status == "failed":
+                text = f"失败 · {job.title}"
+                if job.error:
+                    text += f"（{job.error.splitlines()[0]}）"
+            elif job.status == "cancelled":
+                text = f"已取消 · {job.title}"
+            self.banner_label.setText(text)
+            if job.progress >= 0:
+                self.banner_progress.setRange(0, 1000)
+                self.banner_progress.setValue(int(max(0.0, min(1.0, job.progress)) * 1000))
+            else:
+                self.banner_progress.setRange(0, 0)
+            self.banner_cancel.setVisible(running)
+            self.banner_cancel.setEnabled(running)
+            self.banner_log.setEnabled(True)
+
+        for finished in list(self.tasks.history):
+            job_id = id(finished)
+            if job_id in self._seen_jobs:
+                continue
+            self._seen_jobs.add(job_id)
+            self._handle_job_finished(finished)
+
+    def _handle_job_finished(self, job) -> None:
+        if job.status == "ok":
+            if job.kind in ("build", "import") and job.result.get("install_id"):
+                install = self.cfg.get("installs", job.result["install_id"])
+                prefix = "编译完成" if job.kind == "build" else "已导入"
+                self.toast(f"{prefix}：{install['name'] if install else job.title}")
+            elif job.kind == "scan":
+                self.toast(f"扫描完成，共 {job.result.get('count', 0)} 个模型")
+            else:
+                self.toast(f"完成 · {job.title}")
+        elif job.status == "failed":
+            first = job.error.splitlines()[0] if job.error else ""
+            self.toast(f"失败 · {job.title}" + (f"（{first}）" if first else ""))
+        elif job.status == "cancelled":
+            self.toast(f"已取消 · {job.title}")
+        self.refresh_pages()
+
+    def _show_task_log(self) -> None:
+        job = self._banner_job
+        if job:
+            dialogs.log_dialog(self, f"任务日志 · {job.title}", list(job.log))
+
+    def _auto_rescan_models(self) -> None:
+        self.pages["models"]._scan_all()
+
+    # -- server -------------------------------------------------------------
+    def start_preset_by_name(self, wanted: str) -> None:
+        for preset in self.cfg.presets:
+            if preset.get("id") == wanted or preset.get("name") == wanted:
+                self.start_server(preset)
+                return
+        self.toast(f"找不到预设：{wanted}")
+
+    def handle_command(self, command: str) -> None:
+        command = (command or "").strip()
+        if command.startswith("page:"):
+            self.show_page(command.split(":", 1)[1])
+        elif command.startswith("start:"):
+            self.start_preset_by_name(command.split(":", 1)[1])
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _drain_run_events(self) -> None:
+        while True:
+            try:
+                kind, payload = self._run_events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "line":
+                self.pages["run"].append_log(payload)
+            elif kind == "state":
+                server = payload
+                if server is not self.server:
+                    continue
+                previous = self._last_server_state
+                self._last_server_state = server.state
+                self.pages["run"].refresh()
+                if server.state == "ready":
+                    self.toast(f"服务已就绪：{server.url}")
+                elif server.state == "error":
+                    self.toast("服务启动失败，查看「运行」页日志")
+                elif server.state == "stopped" and previous in ("starting", "ready", "stopping"):
+                    self.toast("服务已停止")
+
+    def start_server(self, preset: dict) -> None:
+        install = self.cfg.get("installs", preset.get("install_id"))
+        problems = presets_service.validate(preset, install)
+        if problems:
+            dialogs.alert(self, "还不能启动", "\n".join(problems), "warning")
+            return
+        if self.server and self.server.alive:
+            if self.server.state == "stopping":
+                dialogs.alert(self, "服务正在停止", "等它完全退出（一两秒）后再启动。", "info")
+            else:
+                dialogs.alert(self, "已有服务在运行", "先停止当前服务，再启动新的。", "warning")
+            return
+
+        params = preset.setdefault("params", {})
+        port = int(params.get("port", 9931))
+        if not runtime.is_port_free(port):
+            new_port = runtime.next_free_port(port)
+
+            def switch() -> None:
+                params["port"] = new_port
+                self.cfg.save()
+                self.start_server(preset)
+
+            if dialogs.confirm(
+                self,
+                f"端口 {port} 被占用",
+                f"改用一个空闲端口 {new_port} 启动？",
+                accept_label=f"改用 {new_port}",
+            ):
+                switch()
+            return
+
+        binary = installs_service.bin_path(install, preset.get("mode", "server"))
+        if binary is None:
+            dialogs.alert(self, "找不到可执行文件", install.get("path", ""), "error")
+            return
+
+        argv = [str(binary), *presets_service.build_argv(preset, install)]
+        env = presets_service.env_for(preset, install)
+        log_name = f"{config.slugify(preset.get('name', 'server'))}-{time.strftime('%Y%m%d-%H%M%S')}.log"
+        log_path = config.logs_dir() / log_name
+        self._last_server_state = None
+        server = runtime.Server(
+            argv=argv,
+            cwd=str(binary.parent),
+            env=env,
+            port=port,
+            host=str(params.get("host", "127.0.0.1")),
+            log_path=str(log_path),
+            on_line=lambda line: self._run_events.put(("line", line)),
+            on_state=lambda state: self._run_events.put(("state", state)),
+            api_key=str(params.get("api_key", "") or ""),
+        )
+        self.server = server
+        self.server_preset = preset
+        self.pages["run"].reset_log()
+        self.pages["run"].refresh()
+        if not server.start():
+            self.toast("启动失败，查看运行页日志")
+            return
+        self.cfg.settings["last_preset"] = preset.get("id")
+        self.cfg.save()
+        self.show_page("run")
+        self.toast("正在启动服务…")
+
+    # -- shutdown -----------------------------------------------------------
+    def closeEvent(self, event) -> None:
+        if self.server and self.server.alive:
+            self.server.stop(grace=4.0)
+        self._timer.stop()
+        event.accept()

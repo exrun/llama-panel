@@ -4,7 +4,7 @@ DESTDIR ?=
 PYTHON ?= python3
 LINUX_PKG := packaging/linux
 
-.PHONY: run check test lint install uninstall deb tarball clean
+.PHONY: run check test lint install uninstall bundle deb tarball clean
 
 run:
 	$(PYTHON) -m llama_panel
@@ -19,6 +19,7 @@ lint:
 	$(PYTHON) -m ruff check .
 	$(PYTHON) -m ruff format --check .
 
+# Source install (needs PySide6-Essentials available to python3; used by the Arch PKGBUILD / dev).
 install:
 	install -d $(DESTDIR)$(PREFIX)/lib/llama-panel $(DESTDIR)$(PREFIX)/bin \
 		$(DESTDIR)$(PREFIX)/share/applications \
@@ -39,24 +40,16 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/share/applications/llama-panel.desktop
 	rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/llama-panel.svg
 
-deb:
+# Self-contained PyInstaller bundle: dist/llama-panel/
+bundle:
+	$(PYTHON) -m PyInstaller --noconfirm --clean packaging/llama-panel.spec
+
+deb: bundle
 	bash $(LINUX_PKG)/build_deb.sh
 
-tarball:
-	rm -rf dist/stage
-	install -d dist/stage/llama-panel-$(VERSION)/bin \
-		dist/stage/llama-panel-$(VERSION)/lib/llama-panel \
-		dist/stage/llama-panel-$(VERSION)/share/applications \
-		dist/stage/llama-panel-$(VERSION)/share/icons/hicolor/scalable/apps
-	cp -r llama_panel dist/stage/llama-panel-$(VERSION)/lib/llama-panel/llama_panel
-	find dist/stage -name '__pycache__' -type d -prune -exec rm -rf {} +
-	find dist/stage -name '*.pyc' -delete
-	install -m 0755 $(LINUX_PKG)/launcher-relocatable.sh dist/stage/llama-panel-$(VERSION)/bin/llama-panel
-	install -m 0644 $(LINUX_PKG)/llama-panel.desktop dist/stage/llama-panel-$(VERSION)/share/applications/llama-panel.desktop
-	install -m 0644 $(LINUX_PKG)/llama-panel.svg dist/stage/llama-panel-$(VERSION)/share/icons/hicolor/scalable/apps/llama-panel.svg
-	tar -C dist/stage -czf dist/llama-panel-$(VERSION)-linux.tar.gz llama-panel-$(VERSION)
-	rm -rf dist/stage
-	@echo "Built: dist/llama-panel-$(VERSION)-linux.tar.gz"
+tarball: bundle
+	tar -C dist -czf dist/llama-panel-$(VERSION)-linux-x86_64.tar.gz llama-panel
+	@echo "Built: dist/llama-panel-$(VERSION)-linux-x86_64.tar.gz"
 
 clean:
 	rm -rf dist build *.egg-info .pytest_cache .ruff_cache

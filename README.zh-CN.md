@@ -2,7 +2,7 @@
 
 [English](README.md) · [![CI](https://github.com/exrun/llama-panel/actions/workflows/ci.yml/badge.svg)](https://github.com/exrun/llama-panel/actions/workflows/ci.yml) · [MIT](LICENSE)
 
-基于 GTK4 + libadwaita 的 Linux 桌面面板，用来管理 **llama.cpp**：仓库、构建配置、可运行版本、本地模型与启动预设，并内置 `llama-server` 进程托管。
+跨平台（Qt 6 / PySide6）的 **llama.cpp** 桌面管理面板，支持 Linux 与 Windows：仓库、构建配置、可运行版本、本地模型与启动预设，并内置 `llama-server` 进程托管。
 
 > 本项目与 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) 没有隶属关系。
 
@@ -11,7 +11,7 @@
 ## 功能
 
 - **仓库**：注册已有的 llama.cpp git 仓库；获取更新后显示领先 / 落后 / 分叉与未提交修改；支持快进、切换 tag/commit 并锁定、回滚。
-- **构建**：按硬件生成构建配置（ROCm/HIP、Vulkan、CUDA、CPU，macOS 为 Metal），一键「编译并安装」，流式日志、可取消、失败时给出诊断提示。
+- **构建**：按硬件生成构建配置（ROCm/HIP、Vulkan、CUDA、CPU，macOS 为 Metal），一键「编译并安装」，流式日志、可取消、失败时给出诊断提示。Windows 上自动使用 Visual Studio 生成器、`--config Release` 与探测到的 CUDA 架构。
 - **版本**：每次构建安装为独立版本目录（`bin/` + 动态库），也可以导入现成的二进制目录（例如下载的 Vulkan 预编译包）。
 - **模型**：添加多个模型目录（LM Studio、Hugging Face 缓存或普通目录）；扫描 `.gguf`，读取元数据与张量表（量化、架构、上下文、层数、分片、mmproj、MTP 头、DFlash 草稿），并按预设估算显存/内存占用。
 - **预设**：版本 + 模型 + 运行参数一起保存，实时预览命令。自动识别模型支持的投机解码器（MTP / DFlash），只显示对应参数。
@@ -23,48 +23,56 @@
 
 ## 平台支持
 
-| 平台 | v0.1 状态 |
+| 平台 | 状态 |
 |---|---|
-| Linux（Debian/Ubuntu 22.04+、Arch） | **正式支持**：`.deb`、可移植压缩包、`PKGBUILD`、`make install` |
-| Windows 10/11 x64 | 尚未发布：服务层已有 `platform/windows.py` 适配器，UI 工具链迁移在路线图中 |
-| macOS（Intel / Apple Silicon） | 尚未发布：服务层已有 `platform/darwin.py` 适配器与 Metal 构建配置，UI 迁移在路线图中 |
+| Linux（Debian/Ubuntu 22.04+、Arch） | **支持**：`.deb`（自包含 bundle）、可移植压缩包、`PKGBUILD`、源码安装 |
+| Windows 10/11 x64 | **支持**：便携 `.zip` 与 Inno Setup 安装器（自包含，无需安装 Python） |
+| macOS（Intel / Apple Silicon） | 尚未打包：使用同一套 Qt UI，服务层已有 `darwin` 适配器与 Metal 构建配置 |
 
-Linux 依赖：Python ≥ 3.10、PyGObject（`python3-gi`）、GTK ≥ 4.6（`gir1.2-gtk-4.0`）、libadwaita ≥ 1.1（`gir1.2-adw-1`）。
+预编译包自带 Python 与 Qt，无需额外安装运行时。只有从源码构建 llama.cpp 时才需要：`git`、`cmake`、C/C++ 编译器（Windows 为 MSVC Build Tools），以及对应后端的 SDK：Vulkan 需要 `glslc` + Vulkan SDK/头文件，HIP 需要 ROCm，CUDA 需要 CUDA Toolkit。
 
-可选（只在从源码构建 llama.cpp 时需要）：`git`、`cmake`、`ninja-build`、C/C++ 编译器；Vulkan 需要 `glslc` + `libvulkan-dev`；HIP 需要 ROCm（`hipcc`/`hipconfig`）；CUDA 需要 `nvcc`。
+从源码运行需要 Python ≥ 3.10 与 `PySide6-Essentials`（`pip install PySide6-Essentials`）。
 
 ## 安装
 
-### Debian / Ubuntu 包
+### Windows
 
-从 [Releases](https://github.com/exrun/llama-panel/releases) 下载 `llama-panel_<版本>_all.deb`：
+从 [Releases](https://github.com/exrun/llama-panel/releases) 下载：
+
+- `llama-panel-<版本>-windows-x64-setup.exe`：安装版（按用户安装，可选桌面快捷方式）；
+- `llama-panel-<版本>-windows-x64.zip`：便携版，解压后运行 `llama-panel.exe`。
+
+目前未做代码签名，首次运行可能被 SmartScreen 提示，选择「仍要运行」即可。
+
+### Debian / Ubuntu
 
 ```bash
-sudo apt install ./llama-panel_<版本>_all.deb
+sudo apt install ./llama-panel_<版本>_amd64.deb
 llama-panel
 ```
 
-### 可移植压缩包
+### Linux 压缩包
 
 ```bash
-tar -xzf llama-panel-<版本>-linux.tar.gz
-./llama-panel-<版本>/bin/llama-panel
+tar -xzf llama-panel-<版本>-linux-x86_64.tar.gz
+./llama-panel/llama-panel
 ```
 
-### 从源码安装（用户级，无需 sudo）
-
-```bash
-make install        # 安装到 ~/.local（bin、lib、.desktop、图标）
-llama-panel
-make uninstall
-```
+bundle 需要常见的 X11/GL 运行库（Ubuntu/Debian 上为 `libxcb-cursor0 libxkbcommon-x11-0 libgl1 libegl1 libfontconfig1 libdbus-1-3`），`.deb` 已声明这些依赖。
 
 ### Arch Linux
 
-仓库自带 `packaging/linux/arch/PKGBUILD`（发布 tag 时请更新 `sha256sums`）：
+`packaging/linux/arch/PKGBUILD` 从源码安装，依赖 `python` 与 `pyside6`：
 
 ```bash
 cd packaging/linux/arch && makepkg -si
+```
+
+### 从源码运行（各支持平台）
+
+```bash
+python3 -m pip install PySide6-Essentials
+make run            # 或 make install（安装到 ~/.local）/ make uninstall
 ```
 
 ## 使用
@@ -75,26 +83,25 @@ cd packaging/linux/arch && makepkg -si
 4. **预设** → 「新建预设」→ 选择版本、模型和参数；投机解码区域会随所选模型变化。
 5. **运行** → 「启动」，`/health` 就绪后可打开 Web UI；停止后点「重新启动」再次拉起同一预设。
 
-## 数据位置（Linux，XDG）
+## 数据位置
 
-| 路径 | 内容 |
-|---|---|
-| `~/.config/llama-panel/config.json` | 仓库、构建配置、版本、模型来源、预设 |
-| `~/.local/share/llama-panel/installs/<名字>/` | 已安装版本（`bin/`、动态库、`install.json`） |
-| `~/.local/state/llama-panel/logs/` | 构建与运行日志 |
-| `~/.cache/llama-panel/` | 模型元数据缓存、参数缓存 |
+| 平台 | 配置 | 版本 / 缓存 | 日志 |
+|---|---|---|---|
+| Linux | `~/.config/llama-panel/` | `~/.local/share/llama-panel/`、`~/.cache/llama-panel/` | `~/.local/state/llama-panel/logs/` |
+| Windows | `%APPDATA%\llama-panel\` | `%LOCALAPPDATA%\llama-panel\` | `%LOCALAPPDATA%\llama-panel\state\logs\` |
+| macOS | `~/Library/Application Support/llama-panel/` | `~/Library/Caches/llama-panel/` | `~/Library/Logs/llama-panel/` |
 
-可用 `LLAMA_PANEL_CONFIG_DIR`、`LLAMA_PANEL_DATA_DIR`、`LLAMA_PANEL_STATE_DIR`、`LLAMA_PANEL_CACHE_DIR` 覆盖（测试与便携使用）。macOS / Windows 使用各自的原生用户目录。
+可用 `LLAMA_PANEL_CONFIG_DIR`、`LLAMA_PANEL_DATA_DIR`、`LLAMA_PANEL_STATE_DIR`、`LLAMA_PANEL_CACHE_DIR` 覆盖（测试与便携使用）。
 
 ## 工作机制
 
 ### 构建后端
 
-后端定义在 `llama_panel/data/build_profiles.json`（标签、支持的系统、CMake 变量模板），`builder.py` 负责渲染（如 `GPU_TARGETS=${arch}`）并附加通用 Release 参数。
+后端定义在 `llama_panel/data/build_profiles.json`（标签、支持的系统、CMake 变量模板），`builder.py` 负责渲染（如 `GPU_TARGETS=${arch}`）、选择生成器（Ninja、Unix Makefiles、经 `vswhere` 探测的 Visual Studio + `-A x64`）并处理多配置产物目录（`bin/Release/`）。
 
 - **HIP**：用 `rocminfo` 探测 gfx 架构；`GGML_HIP_MMQ_MFMA` 只对 CDNA 架构（gfx908/gfx90a/gfx94x/gfx950）开启，Vega/RDNA 关闭。
 - **Vulkan**：需要 `glslc`、Vulkan 头文件与 loader。
-- **CUDA**：检测到 `nvcc` 时提供。
+- **CUDA**：检测到 `nvcc` 时提供；按第一块 GPU 的 compute capability 设置 `CMAKE_CUDA_ARCHITECTURES`。
 - **Metal**：macOS 上提供。
 - **CPU**：始终可用。
 
@@ -123,12 +130,26 @@ cd packaging/linux/arch && makepkg -si
 ## 开发
 
 ```bash
-python3 -m pip install --user pytest ruff
-make test        # pytest（不需要显示器）
-make lint        # ruff check + format --check
+python3 -m pip install PySide6-Essentials pytest ruff pyinstaller
+make test                 # pytest（Qt 使用 offscreen 平台，无需显示器）
+make lint                 # ruff check + format --check
 make run
-make deb         # dist/llama-panel_<版本>_all.deb
-make tarball     # dist/llama-panel_<版本>-linux.tar.gz
+make bundle               # PyInstaller onedir -> dist/llama-panel/
+make tarball              # dist/llama-panel-<版本>-linux-x86_64.tar.gz
+make deb                  # dist/llama-panel_<版本>_amd64.deb
+```
+
+无头 UI 冒烟（用 Qt offscreen 把每个页面渲染成 PNG）：
+
+```bash
+QT_QPA_PLATFORM=offscreen python3 -m llama_panel --selftest --out /tmp/lp-selftest
+```
+
+Windows 构建（在仓库根目录的 PowerShell 中，需 Python 3.12 + `PySide6-Essentials` + `pyinstaller`）：
+
+```powershell
+pwsh packaging\windows\build.ps1
+# 可选安装包：ISCC.exe packaging\windows\llama-panel.iss
 ```
 
 手动测试建议用临时目录：
@@ -142,9 +163,9 @@ LLAMA_PANEL_STATE_DIR=/tmp/lp/state LLAMA_PANEL_CACHE_DIR=/tmp/lp/cache make run
 
 ## 路线图
 
-- **v0.1**（当前）：Linux 发布（`.deb`、压缩包、`PKGBUILD`）；服务层跨平台适配；测试与 CI。
-- **v0.2**：跨平台 UI（计划 PySide6）与 Windows/macOS 安装包。
-- 后续：界面国际化（中/英）、签名发布、更多构建后端。
+- **v0.1**：Linux GTK 版本（仍可通过 `v0.1.0` tag 获取）。
+- **v0.2**（当前）：Qt 6（PySide6）统一 UI；Windows 便携 zip + Inno Setup 安装器；Windows 服务层补齐（无控制台弹窗、Job Object、UTF-8 管道、MSVC/CUDA 构建）；CI 增加 offscreen UI 测试。
+- 后续：macOS 打包（同一套 Qt UI）、界面国际化（中/英）、代码签名、更多构建选项。
 
 ## 许可证
 

@@ -124,6 +124,7 @@ def run_command(
 ) -> int:
     """流式执行命令；把输出逐行写入 job.log。取消时杀掉整个进程组。"""
     job.add_line("$ " + shlex.join(cmd))
+    platform = current_platform()
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -131,9 +132,12 @@ def run_command(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
-        **current_platform().popen_kwargs(),
+        **platform.popen_kwargs(),
     )
+    platform.adopt_process(proc)
     job.proc = proc
     if stdin_text is not None:
         try:
@@ -165,7 +169,10 @@ def capture(cmd: list[str], cwd: str | None = None, env: dict | None = None, tim
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
+            **current_platform().run_kwargs(),
         )
         return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
     except FileNotFoundError:

@@ -1,13 +1,19 @@
 #!/bin/bash
-# Build dist/llama-panel_<version>_all.deb
+# Build dist/llama-panel_<version>_amd64.deb from the PyInstaller bundle (dist/llama-panel).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 LINUX_DIR="$ROOT/packaging/linux"
 VERSION=$(python3 -c "import sys; sys.path.insert(0, '$ROOT'); import llama_panel; print(llama_panel.__version__)")
+BUNDLE="$ROOT/dist/llama-panel"
+if [ ! -x "$BUNDLE/llama-panel" ]; then
+  echo "error: PyInstaller bundle not found at $BUNDLE. Run 'make bundle' first." >&2
+  exit 1
+fi
+
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
-APP="$STAGE/llama-panel_${VERSION}_all"
+APP="$STAGE/llama-panel_${VERSION}_amd64"
 
 install -d \
   "$APP/DEBIAN" \
@@ -17,11 +23,11 @@ install -d \
   "$APP/usr/share/icons/hicolor/scalable/apps" \
   "$APP/usr/share/doc/llama-panel"
 
-cp -r "$ROOT/llama_panel" "$APP/usr/lib/llama-panel/"
-find "$APP/usr/lib/llama-panel" -name '__pycache__' -type d -prune -exec rm -rf {} +
-find "$APP/usr/lib/llama-panel" -name '*.pyc' -delete
-
-sed 's|__LIBDIR__|/usr/lib/llama-panel|g' "$LINUX_DIR/launcher.sh" > "$APP/usr/bin/llama-panel"
+cp -a "$BUNDLE/." "$APP/usr/lib/llama-panel/"
+cat > "$APP/usr/bin/llama-panel" <<'EOF'
+#!/bin/sh
+exec /usr/lib/llama-panel/llama-panel "$@"
+EOF
 chmod 0755 "$APP/usr/bin/llama-panel"
 install -m 0644 "$LINUX_DIR/llama-panel.desktop" "$APP/usr/share/applications/llama-panel.desktop"
 install -m 0644 "$LINUX_DIR/llama-panel.svg" "$APP/usr/share/icons/hicolor/scalable/apps/llama-panel.svg"
@@ -34,10 +40,10 @@ Package: llama-panel
 Version: ${VERSION}
 Section: utils
 Priority: optional
-Architecture: all
+Architecture: amd64
 Installed-Size: ${SIZE}
 Homepage: https://github.com/exrun/llama-panel
-Depends: python3 (>= 3.10), python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1
+Depends: libc6 (>= 2.35), libfontconfig1, libfreetype6, libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libxcb-cursor0, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, libxcb-randr0, libxcb-render-util0, libxcb-shape0, libxcb-xfixes0, libxcb-xinerama0, libxcb-xkb1, libdbus-1-3, libx11-6, libxext6, libxi6
 Recommends: git, cmake, ninja-build, glslc, libvulkan-dev
 Maintainer: exrun <exrun@users.noreply.github.com>
 Description: desktop manager for llama.cpp
@@ -47,5 +53,5 @@ EOF
 printf '\n' >> "$APP/DEBIAN/control"
 
 mkdir -p "$ROOT/dist"
-dpkg-deb --build --root-owner-group "$APP" "$ROOT/dist/llama-panel_${VERSION}_all.deb"
-echo "Built: $ROOT/dist/llama-panel_${VERSION}_all.deb"
+dpkg-deb --build --root-owner-group "$APP" "$ROOT/dist/llama-panel_${VERSION}_amd64.deb"
+echo "Built: $ROOT/dist/llama-panel_${VERSION}_amd64.deb"

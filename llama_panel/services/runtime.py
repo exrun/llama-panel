@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -90,6 +91,8 @@ class Server:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
                 **current_platform().popen_kwargs(),
             )
@@ -97,6 +100,7 @@ class Server:
             self._set_state("error", str(exc))
             self._close_log()
             return False
+        current_platform().adopt_process(self.proc)
         self._set_state("starting")
         threading.Thread(target=self._reader, daemon=True).start()
         threading.Thread(target=self._health, daemon=True).start()
@@ -189,8 +193,25 @@ class Server:
 
 
 def is_port_free(port: int, host: str = "0.0.0.0") -> bool:
+    """Check whether a port is free in a way that works on Linux, macOS and Windows.
+
+    SO_REUSEADDR has different semantics across platforms (on Windows/macOS a plain bind may
+    succeed while another socket is listening on 127.0.0.1), so probe with a TCP connect first.
+    """
+    probe_host = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.settimeout(0.3)
+        try:
+            if sock.connect_ex((probe_host, port)) == 0:
+                return False
+        except OSError:
+            pass
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if sys.platform == "win32" and exclusive is not None:
+            sock.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind((host, port))
             return True

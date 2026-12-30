@@ -1,109 +1,162 @@
-"""应用入口。"""
+"""Application entry point (Qt / PySide6)."""
 
 from __future__ import annotations
 
+import json
+import os
 import sys
+import time
 from pathlib import Path
 
-import gi
+from . import __app_id__, __version__
 
-gi.require_version("Gtk", "4.0")
-gi.require_version("Adw", "1")
-
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
-
-from . import __app_id__, __version__  # noqa: E402
-from .platform import current as current_platform  # noqa: E402
-from .services import detect  # noqa: E402
-from .services.config import Config  # noqa: E402
-from .ui import selftest  # noqa: E402
-from .ui.window import MainWindow  # noqa: E402
+SINGLE_INSTANCE_NAME = "llama-panel-single"
+_SINGLE_SERVER = None
 
 
-class Application(Adw.Application):
-    def __init__(self, cfg: Config, initial_page: str | None = None, start_preset: str | None = None):
-        super().__init__(application_id=__app_id__, flags=Gio.ApplicationFlags.FLAGS_NONE)
-        self.cfg = cfg
-        self.info: dict = {}
-        self.window: MainWindow | None = None
-        self.initial_page = initial_page
-        self.start_preset = start_preset
-        self._started = False
-        self.connect("startup", self._on_startup)
-        self.connect("activate", self._on_activate)
-
-    def _on_startup(self, _app) -> None:
-        GLib.set_prgname("llama-panel")
-        GLib.set_application_name("llama.cpp 面板")
-        selftest.check()
-        provider = Gtk.CssProvider()
-        css_path = Path(__file__).parent / "ui" / "app.css"
-        provider.load_from_path(str(css_path))
-        display = Gdk.Display.get_default()
-        if display is not None:
-            Gtk.StyleContext.add_provider_for_display(
-                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-            )
-        self.info = detect.detect()
-        scheme = self.cfg.settings.get("theme", "system")
-        manager = Adw.StyleManager.get_default()
-        manager.set_color_scheme(
-            {
-                "light": Adw.ColorScheme.FORCE_LIGHT,
-                "dark": Adw.ColorScheme.FORCE_DARK,
-            }.get(scheme, Adw.ColorScheme.DEFAULT)
-        )
-        current_platform().register_signals(GLib, self._on_signal)
-
-    def _on_signal(self, *_args) -> bool:
-        # 终端 Ctrl-C / kill 时也走正常关闭流程，确保子进程 llama-server 被停掉。
-        if self.window is not None:
-            self.window.close()
+def _parse_args(args: list[str]) -> dict:
+    result = {"version": False, "page": None, "start": None, "selftest": False, "out": None}
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--version":
+            result["version"] = True
+            index += 1
+        elif arg == "--selftest":
+            result["selftest"] = True
+            index += 1
+        elif arg in ("--page", "--start", "--out") and index + 1 < len(args):
+            result[arg[2:]] = args[index + 1]
+            index += 2
         else:
-            self.quit()
-        return True
+            index += 1
+    return result
 
-    def _on_activate(self, _app) -> None:
-        if self.window is None:
-            self.window = MainWindow(self)
-        self.window.present()
-        if self.initial_page and self.initial_page in self.window.pages:
-            self.window.stack.set_visible_child_name(self.initial_page)
-        if self.start_preset and not self._started:
-            self._started = True
-            GLib.idle_add(self._start_preset)
-        for warning in self.cfg.warnings:
-            self.window.toast(warning)
-        self.cfg.warnings.clear()
 
-    def _start_preset(self) -> bool:
-        wanted = self.start_preset or ""
-        for preset in self.cfg.presets:
-            if preset.get("id") == wanted or preset.get("name") == wanted:
-                if self.window:
-                    self.window.start_server(preset)
-                return False
-        if self.window:
-            self.window.toast(f"找不到预设：{wanted}")
+def _forward_to_existing(command: str) -> bool:
+    from PySide6.QtNetwork import QLocalSocket
+
+    socket = QLocalSocket()
+    socket.connectToServer(SINGLE_INSTANCE_NAME)
+    if not socket.waitForConnected(200):
         return False
+    socket.write(command.encode("utf-8"))
+    socket.flush()
+    socket.waitForBytesWritten(500)
+    socket.disconnectFromServer()
+    return True
+
+
+def _start_single_instance_server(win) -> object | None:
+    from PySide6.QtNetwork import QLocalServer
+
+    server = QLocalServer()
+    QLocalServer.removeServer(SINGLE_INSTANCE_NAME)
+    if not server.listen(SINGLE_INSTANCE_NAME):
+        return None
+
+    def on_connection() -> None:
+        while server.hasPendingConnections():
+            connection = server.nextPendingConnection()
+            if connection.waitForReadyRead(300):
+                command = bytes(connection.readAll()).decode("utf-8", "replace").strip()
+                win.handle_command(command)
+            connection.disconnectFromServer()
+
+    server.newConnection.connect(on_connection)
+    return server
+
+
+def _run_selftest(app, win, out_dir: str | None) -> int:
+    target = Path(out_dir) if out_dir else Path("selftest-out")
+    target.mkdir(parents=True, exist_ok=True)
+    report = {"version": __version__, "pages": []}
+    for name in ("repos", "installs", "models", "presets", "run"):
+        win.show_page(name)
+        for _ in range(6):
+            app.processEvents()
+        pixmap = win.grab()
+        pixmap.save(str(target / f"{name}.png"))
+        report["pages"].append({"name": name, "width": pixmap.width(), "height": pixmap.height()})
+    (target / "selftest.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    win.close()
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = list(argv if argv is not None else sys.argv)
-    if "--version" in args:
-        print(f"llama-panel {__version__}")
+    global _SINGLE_SERVER
+    args = _parse_args(list(argv if argv is not None else sys.argv))
+    if args["version"]:
+        if sys.stdout is not None:
+            print(f"llama-panel {__version__}")
         return 0
-    page = None
-    start = None
-    for flag in ("--page", "--start"):
-        if flag in args:
-            index = args.index(flag)
-            if index + 1 < len(args):
-                if flag == "--page":
-                    page = args[index + 1]
-                else:
-                    start = args[index + 1]
-                del args[index : index + 2]
+
+    from PySide6.QtCore import QTimer
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QApplication
+
+    from .services import detect
+    from .services.config import Config
+    from .ui_qt import theme
+    from .ui_qt.window import MainWindow
+
+    qt_argv = [sys.argv[0] if sys.argv else "llama-panel"]
+    app = QApplication.instance() or QApplication(qt_argv)
+    app.setApplicationName("llama-panel")
+    app.setApplicationDisplayName("llama.cpp 面板")
+    app.setDesktopFileName(__app_id__)
+
+    if not args["selftest"]:
+        command = ""
+        if args["page"]:
+            command = f"page:{args['page']}"
+        elif args["start"]:
+            command = f"start:{args['start']}"
+        try:
+            if _forward_to_existing(command):
+                return 0
+        except Exception:  # noqa: BLE001 - never fail to start because of single-instance probing
+            pass
+
     cfg = Config()
-    app = Application(cfg, initial_page=page, start_preset=start)
-    return app.run(args)
+    theme_setting = os.environ.get("LLAMA_PANEL_THEME") or cfg.settings.get("theme", "system")
+    dark = theme.pick_dark(app, theme_setting)
+    colors = theme.DARK if dark else theme.LIGHT
+    app.setStyle("Fusion")
+    theme.apply_palette(app, colors)
+    app.setStyleSheet(theme.build_qss(colors))
+    icon_path = Path(__file__).parent / "assets" / "icon.png"
+    if icon_path.exists():
+        app.setWindowIcon(QIcon(str(icon_path)))
+
+    info = detect.detect()
+    win = MainWindow(app, cfg, info)
+    if not args["selftest"]:
+        try:
+            _SINGLE_SERVER = _start_single_instance_server(win)
+        except Exception:  # noqa: BLE001
+            _SINGLE_SERVER = None
+
+    win.show()
+    if args["page"]:
+        win.show_page(args["page"])
+    if args["selftest"]:
+        if args["start"]:
+            win.start_preset_by_name(args["start"])
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                app.processEvents()
+                server = win.server
+                if server is not None and server.state in ("ready", "error", "stopped"):
+                    break
+                time.sleep(0.05)
+            for _ in range(20):
+                app.processEvents()
+                time.sleep(0.02)
+        return _run_selftest(app, win, args["out"])
+    if args["start"]:
+        QTimer.singleShot(200, lambda: win.start_preset_by_name(args["start"] or ""))
+    for warning in cfg.warnings:
+        win.toast(warning)
+    cfg.warnings.clear()
+    return app.exec()

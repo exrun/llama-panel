@@ -20,8 +20,14 @@ def clean_dir_env(monkeypatch):
     return monkeypatch
 
 
+def _set_home(monkeypatch, path):
+    # Path.home() reads HOME on POSIX and USERPROFILE on Windows.
+    monkeypatch.setenv("HOME", str(path))
+    monkeypatch.setenv("USERPROFILE", str(path))
+
+
 def test_linux_xdg_paths(clean_dir_env, tmp_path):
-    clean_dir_env.setenv("HOME", str(tmp_path))
+    _set_home(clean_dir_env, tmp_path)
     platform = LinuxPlatform()
     assert platform.config_dir() == tmp_path / ".config" / "llama-panel"
     assert platform.data_dir() == tmp_path / ".local" / "share" / "llama-panel"
@@ -37,7 +43,7 @@ def test_linux_dir_override_wins(clean_dir_env, tmp_path):
 
 
 def test_darwin_paths(clean_dir_env, tmp_path):
-    clean_dir_env.setenv("HOME", str(tmp_path))
+    _set_home(clean_dir_env, tmp_path)
     platform = DarwinPlatform()
     assert platform.config_dir() == tmp_path / "Library" / "Application Support" / "llama-panel"
     assert platform.cache_dir() == tmp_path / "Library" / "Caches" / "llama-panel"
@@ -117,7 +123,7 @@ def test_git_env_disables_prompts():
 
 
 def test_unknown_platform_falls_back_to_xdg(clean_dir_env, tmp_path):
-    clean_dir_env.setenv("HOME", str(tmp_path))
+    _set_home(clean_dir_env, tmp_path)
     platform = base.Platform()
     assert platform.config_dir() == tmp_path / ".config" / "llama-panel"
 

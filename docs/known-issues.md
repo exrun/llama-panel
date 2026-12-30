@@ -33,6 +33,13 @@ Keep `K=q4_0` and set `V=f16`, or use `q8_0` for both. This may be specific to c
 
 A `mmproj` file newer than the installed llama.cpp build can fail to load (`load_hparams: unknown projector type ...`). The run page shows this hint. Either set `mmproj` to none in the preset (text-only) or update the llama.cpp repository and rebuild.
 
+## Windows notes
+
+- **SmartScreen / antivirus warnings** — release binaries are not code-signed yet, so Windows may show a SmartScreen prompt on first launch ("More info → Run anyway").
+- **Stop is not graceful** — `llama-server.exe` cannot receive `CTRL_BREAK` from a windowed app without a console; the panel terminates it (`terminate()` then `taskkill /T /F`). The port is freed and the state returns to *stopped*, but llama-server does not print its shutdown log line. A Job Object additionally makes sure the child process dies if the panel crashes.
+- **Building from source** — install Visual Studio 2022 Build Tools (Desktop development with C++), CMake, Git and (for CUDA) the CUDA Toolkit. The panel selects the *Visual Studio 17 2022* generator and builds `--config Release`; Ninja is only used when `cl.exe` is available in `PATH` (Developer Command Prompt). `vswhere.exe` is used to detect Visual Studio; if it is missing the preflight shows a warning with a `winget` hint.
+- **Chinese Windows and UTF-8** — the panel forces UTF-8 for all child process pipes, so model paths with non-ASCII characters and UTF-8 logs work even with the default GBK code page.
+
 ## GPU memory estimator is approximate
 
 The preset page shows estimated VRAM/RAM usage. Overhead constants are empirical defaults (`FIXED_GPU_MIB`, `SPEC_EXTRA_MIB`, `CPU_COMPUTE_MIB` in `services/estimate.py`) and can be overridden with `LLAMA_PANEL_EST_GPU_OVERHEAD_MIB`, `LLAMA_PANEL_EST_SPEC_EXTRA_MIB`, `LLAMA_PANEL_EST_CPU_COMPUTE_MIB`. Always confirm with the actual numbers in llama-server's load log.

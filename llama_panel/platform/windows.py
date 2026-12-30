@@ -11,9 +11,13 @@ import os
 import shutil
 import signal
 import subprocess
+import threading
 from pathlib import Path
 
 from .base import Platform, first_line, run
+
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
 
 def _powershell(command: str, timeout: float = 10) -> tuple[int, str]:
@@ -24,6 +28,11 @@ class WindowsPlatform(Platform):
     key = "windows"
     display_name = "Windows"
     has_posix_signals = False
+
+    def __init__(self):
+        super().__init__()
+        self._job_handle = None
+        self._job_lock = threading.Lock()
 
     def exe_suffix(self) -> str:
         return ".exe"
@@ -54,8 +63,83 @@ class WindowsPlatform(Platform):
 
     # -- processes -----------------------------------------------------------
     def popen_kwargs(self) -> dict:
-        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        flags = _CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP
         return {"creationflags": flags} if flags else {}
+
+    def run_kwargs(self) -> dict:
+        return {"creationflags": _CREATE_NO_WINDOW} if _CREATE_NO_WINDOW else {}
+
+    def adopt_process(self, proc) -> None:
+        """Put the child into a Job Object so it dies if the panel process dies."""
+        if os.name != "nt":
+            return
+        try:
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+            kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+            kernel32.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                wintypes.LPVOID,
+                wintypes.DWORD,
+            ]
+            kernel32.SetInformationJobObject.restype = wintypes.BOOL
+            kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+
+            class _IoCounters(ctypes.Structure):
+                _fields_ = [
+                    (name, ctypes.c_ulonglong)
+                    for name in (
+                        "ReadOperationCount",
+                        "WriteOperationCount",
+                        "OtherOperationCount",
+                        "ReadTransferCount",
+                        "WriteTransferCount",
+                        "OtherTransferCount",
+                    )
+                ]
+
+            class _BasicLimits(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                    ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class _ExtendedLimits(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BasicLimits),
+                    ("IoInfo", _IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            with self._job_lock:
+                if self._job_handle is None:
+                    job = kernel32.CreateJobObjectW(None, None)
+                    if not job:
+                        return
+                    info = _ExtendedLimits()
+                    info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                    kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+                    self._job_handle = job
+                handle = getattr(proc, "_handle", None)
+                if handle is None:
+                    return
+                kernel32.AssignProcessToJobObject(self._job_handle, wintypes.HANDLE(int(handle)))
+        except Exception:  # noqa: BLE001 - best effort only; never break spawning
+            pass
 
     def signal_process(self, proc, sig: str) -> None:
         if proc.poll() is not None:
@@ -180,3 +264,18 @@ class WindowsPlatform(Platform):
             "headers": headers,
             "glslc": glslc,
         }
+
+    def tools(self) -> dict:
+        tools = super().tools()
+        roots = [
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")),
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")),
+        ]
+        vswhere = ""
+        for root in roots:
+            candidate = root / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+            if candidate.is_file():
+                vswhere = str(candidate)
+                break
+        tools["vswhere"] = {"path": vswhere, "version": ""}
+        return tools

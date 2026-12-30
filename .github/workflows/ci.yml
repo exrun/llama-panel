@@ -12,8 +12,8 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install ruff
@@ -39,13 +39,22 @@ jobs:
             python-version: "3.12"
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install test dependencies
-        run: python -m pip install pytest
-      - name: Run tests
+      - name: Install dependencies
+        run: python -m pip install pytest "PySide6-Essentials>=6.6"
+      - name: Run tests (offscreen Qt)
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: python -m pytest -q
       - name: Byte-compile
         run: python -m compileall -q llama_panel
+      - name: Offscreen UI selftest (Linux)
+        if: runner.os == 'Linux'
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m llama_panel --selftest --out selftest-out
+          test -f selftest-out/selftest.json

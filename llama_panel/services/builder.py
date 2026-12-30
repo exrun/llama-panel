@@ -51,12 +51,24 @@ def _default_generator(info: dict) -> str:
     tools = info.get("tools") or {}
     key = platform_key(info)
     if key == "windows":
+        # Ninja needs cl.exe in PATH (only true inside a VS developer prompt), so a GUI app
+        # should default to the Visual Studio generator whenever VS / Build Tools is installed.
+        if tools.get("vswhere", {}).get("path"):
+            return "Visual Studio 17 2022"
         if tools.get("ninja", {}).get("path"):
             return "Ninja"
         return "Visual Studio 17 2022"
     if tools.get("ninja", {}).get("path"):
         return "Ninja"
     return "Unix Makefiles"
+
+
+def is_multi_config(generator: str) -> bool:
+    return (
+        generator.startswith("Visual Studio")
+        or generator.startswith("Xcode")
+        or (generator == "Ninja Multi-Config")
+    )
 
 
 def make_profile(repo: dict, backend: str, arch: str, info: dict) -> dict:
@@ -109,6 +121,7 @@ def resolve_vars(profile: dict, info: dict) -> dict:
         "arch": arch,
         "rocm": info["rocm"]["path"],
         "hip_clang": info["rocm"]["clang"],
+        "cuda_arch": str((info.get("cuda") or {}).get("arch") or ""),
     }
     for key, value in template.items():
         rendered = str(value)
@@ -145,6 +158,20 @@ def preflight(profile: dict, repo: dict, info: dict) -> list[dict]:
         add("error", "找不到 git", f"{install_cmd} git")
     if not Path(repo["path"]).is_dir():
         add("error", f"仓库目录不存在：{repo['path']}")
+    if key == "windows":
+        generator = str(profile.get("generator") or "")
+        if generator.startswith("Visual Studio") and not tools.get("vswhere", {}).get("path"):
+            add(
+                "warn",
+                "找不到 Visual Studio / Build Tools",
+                "winget install Microsoft.VisualStudio.2022.BuildTools（勾选 C++ 生成工具）",
+            )
+        if generator == "Ninja" and not tools.get("cl", {}).get("path"):
+            add(
+                "warn",
+                "Ninja 生成器需要 cl.exe 在 PATH 中",
+                "请从「x64 Native Tools Command Prompt for VS」启动，或改用 Visual Studio 生成器",
+            )
 
     backend = profile.get("backend")
     backend_info = load_backends().get(backend or "", {})
@@ -212,10 +239,21 @@ def diagnose(lines: list[str]) -> list[str]:
     return hints
 
 
+def _artifact_dir(build_dir: Path) -> Path:
+    """Locate built binaries. Multi-config generators (Visual Studio/Xcode) place them in
+    bin/<Config>/ instead of bin/."""
+    bin_dir = build_dir / "bin"
+    if not bin_dir.is_dir():
+        raise BuildError(f"构建成功但找不到产物目录：{bin_dir}")
+    for config_name in ("Release", "RelWithDebInfo", "MinSizeRel", "Debug"):
+        candidate = bin_dir / config_name
+        if candidate.is_dir() and any(entry.is_file() for entry in candidate.iterdir()):
+            return candidate
+    return bin_dir
+
+
 def _copy_install(build_dir: Path, dest: Path) -> int:
-    src = build_dir / "bin"
-    if not src.is_dir():
-        raise BuildError(f"构建成功但找不到产物目录：{src}")
+    src = _artifact_dir(build_dir)
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
@@ -281,6 +319,8 @@ def build(
     job.progress = 0.10
     jobs = max(1, int(profile.get("jobs") or 1))
     build_cmd = [cmake, "--build", str(build_dir), "--parallel", str(jobs)]
+    if is_multi_config(str(profile.get("generator") or "")):
+        build_cmd += ["--config", "Release"]
 
     def on_line(line: str) -> None:
         match = re.search(r"\[(\d+)/(\d+)\]", line)

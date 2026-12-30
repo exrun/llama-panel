@@ -12,4 +12,4 @@ Terminal=false
 Categories=Development;
 Keywords=llama;llama.cpp;gguf;llm;rocm;hip;vulkan;cuda;metal;
 StartupNotify=true
-StartupWMClass=io.github.exrun.LlamaPanel
+StartupWMClass=llama-panel

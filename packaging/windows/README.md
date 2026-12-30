@@ -1,10 +1,34 @@
-# Windows packaging (planned)
+# Windows packaging
 
-Windows is not a supported release target for v0.1 (the UI is GTK4 + libadwaita).
-The service layer already carries a `llama_panel.platform.windows` adapter
-(paths, process control, hardware probing) so a future port only needs:
+Artifacts are built on a Windows machine (or the `windows-latest` GitHub runner):
 
-1. a UI toolkit that ships well on Windows (PySide6 is the planned direction), and
-2. packaging via PyInstaller + an Inno Setup installer.
+1. Install Python 3.12 and the build dependencies:
 
-See `docs/architecture.md` for the roadmap.
+   ```powershell
+   python -m pip install "PySide6-Essentials>=6.6" pyinstaller
+   ```
+
+2. Build the portable bundle, run the offscreen selftest and create the zip:
+
+   ```powershell
+   pwsh packaging\windows\build.ps1
+   ```
+
+   Output: `dist\llama-panel\` (onedir bundle) and `dist\llama-panel-<version>-windows-x64.zip`.
+
+3. Optional installer ([Inno Setup](https://jrsoftware.org/isinfo.php) 6, `choco install innosetup`):
+
+   ```powershell
+   & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" packaging\windows\llama-panel.iss
+   ```
+
+   Output: `dist\llama-panel-<version>-windows-x64-setup.exe` (per-user install, optional desktop shortcut).
+
+The bundle is self-contained (Python + Qt); end users do not need Python installed. The binaries are not code-signed, so SmartScreen may ask for confirmation on first launch.
+
+Files:
+
+- `build.ps1` — PyInstaller build + selftest + zip
+- `llama-panel.iss` — Inno Setup script
+- `llama-panel.ico` — application icon
+- `version_info.txt` — Windows version resource for `llama-panel.exe`

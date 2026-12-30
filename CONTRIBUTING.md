@@ -5,15 +5,16 @@ Thanks for taking the time to improve llama-panel!
 ## Development setup
 
 - Python ≥ 3.10
-- For the GTK UI: PyGObject, GTK ≥ 4.6, libadwaita ≥ 1.1 (on Debian/Ubuntu: `python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`)
+- Runtime dependency: `python3 -m pip install PySide6-Essentials`
+- Dev tools: `python3 -m pip install pytest ruff pyinstaller`
 - `git`, `cmake`, `ninja-build` and a C/C++ compiler if you want to exercise build profiles
-- Dev tools: `python3 -m pip install --user pytest ruff`
 
 ```bash
-make test     # pytest: service + platform tests, no display required
+make test     # pytest: services, platform and Qt UI tests (Qt runs offscreen, no display required)
 make lint     # ruff check + ruff format --check
 make run      # launch the app with your real config
 make check    # byte-compile all sources
+make bundle   # PyInstaller onedir bundle -> dist/llama-panel/
 ```
 
 To hack on the UI without touching your real data:
@@ -23,18 +24,27 @@ LLAMA_PANEL_CONFIG_DIR=/tmp/lp/config LLAMA_PANEL_DATA_DIR=/tmp/lp/data \
 LLAMA_PANEL_STATE_DIR=/tmp/lp/state LLAMA_PANEL_CACHE_DIR=/tmp/lp/cache make run
 ```
 
+Headless UI check (renders every page to PNG using Qt's offscreen platform plugin):
+
+```bash
+QT_QPA_PLATFORM=offscreen python3 -m llama_panel --selftest --out /tmp/lp-selftest
+```
+
+Windows packaging helpers live in `packaging/windows/` (see its README).
+
 ## Project layout and rules
 
-- `llama_panel/platform/` — everything OS-specific (directories, hardware probes, process signals, library path env vars). **Services must not call `os.killpg`, `LD_LIBRARY_PATH`, `/proc`, `/sys`, `lspci`, etc. directly**; add a method to the platform adapter instead and keep the dict shapes returned by probes identical across OSes.
-- `llama_panel/services/` — GTK-free logic. Must stay importable without `gi` so tests run on all platforms and a future UI toolkit migration is possible.
-- `llama_panel/ui/` — GTK4 views only; no business rules.
+- `llama_panel/platform/` — everything OS-specific (directories, hardware probes, process flags/signals, Job Objects, library path env vars, executable suffix, git env). **Services must not call `os.killpg`, `LD_LIBRARY_PATH`, `/proc`, `/sys`, `lspci`, or pass raw `Popen` flags directly**; add a method to the platform adapter and keep the dict shapes returned by probes identical across OSes.
+- `llama_panel/services/` — toolkit-free logic. Must stay importable without `PySide6` so tests run on all platforms and the UI can be replaced.
+- `llama_panel/ui_qt/` — Qt widgets only; no business rules. Background work goes through `services.tasks` and `services.runtime`; never update widgets from worker threads (the main window drains queues with a timer — see `ui_qt/window.py`).
 - `llama_panel/data/*.json` — data over code: run parameters (`arg_specs.json`), build backends (`build_profiles.json`), known issues (`compat.json`), error hints (`diagnostics.json`). Prefer editing these files over hardcoding values.
 - Avoid machine- or user-specific constants. If a heuristic needed a measured value, make it a documented default with an override (see `services/estimate.py` for the pattern).
 
 ## Tests
 
-- Add a test under `tests/` for every service/platform change. Tests must not require a display, network, or a real llama.cpp checkout.
+- Add a test under `tests/` for every service/platform/UI change. Tests must not require a display, network, or a real llama.cpp checkout.
 - `tests/gguf_util.py` can generate minimal GGUF files (metadata, tensors, shards) for model-scanning tests.
+- Qt tests need `PySide6-Essentials` and set `QT_QPA_PLATFORM=offscreen`; they skip automatically when PySide6 is missing.
 - Run `make test` and `make lint` before opening a PR.
 
 ## Commits and pull requests
@@ -48,9 +58,9 @@ LLAMA_PANEL_STATE_DIR=/tmp/lp/state LLAMA_PANEL_CACHE_DIR=/tmp/lp/cache make run
 
 Use the issue template and include:
 
-- panel version (`llama-panel --version` or the About dialog), distro/desktop, GPU and driver/backend versions (ROCm / CUDA / Vulkan / Metal),
+- panel version (`llama-panel --version` or the About dialog), OS/desktop, GPU and driver/backend versions (ROCm / CUDA / Vulkan / Metal),
 - llama.cpp commit (shown on the Versions page) and how the binary was built,
-- relevant lines from the panel's log (`~/.local/state/llama-panel/logs/`) with any API keys removed.
+- relevant lines from the panel's log (`~/.local/state/llama-panel/logs/` on Linux, `%LOCALAPPDATA%\llama-panel\state\logs\` on Windows) with any API keys removed.
 
 ## Security
 

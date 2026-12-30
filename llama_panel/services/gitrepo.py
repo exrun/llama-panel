@@ -19,8 +19,11 @@ def run(path: Path | str, args: list[str], timeout: float = 60) -> tuple[int, st
             ["git", "-C", str(path), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             env=_env(),
+            **current_platform().run_kwargs(),
         )
     except FileNotFoundError:
         return 127, "git 未安装"

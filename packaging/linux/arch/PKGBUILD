@@ -1,12 +1,12 @@
 # Maintainer: exrun <exrun@users.noreply.github.com>
 pkgname=llama-panel
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Desktop manager for llama.cpp repositories, builds, models and presets"
 arch=('any')
 url="https://github.com/exrun/llama-panel"
 license=('MIT')
-depends=('python' 'python-gobject' 'gtk4' 'libadwaita')
+depends=('python' 'pyside6')
 optdepends=(
   'git: repository sync'
   'cmake: build profiles'

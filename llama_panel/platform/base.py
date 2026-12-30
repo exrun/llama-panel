@@ -9,16 +9,24 @@ import signal
 import subprocess
 from pathlib import Path
 
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
 
 def run(cmd: list[str], timeout: float = 10, env: dict | None = None) -> tuple[int, str]:
     """Run a command and return (returncode, stdout+stderr). Never raises."""
+    kwargs: dict = {}
+    if _CREATE_NO_WINDOW:
+        kwargs["creationflags"] = _CREATE_NO_WINDOW
     try:
         proc = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             env=env,
+            **kwargs,
         )
         return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
     except FileNotFoundError:
@@ -114,7 +122,16 @@ class Platform:
 
     # -- processes -----------------------------------------------------------
     def popen_kwargs(self) -> dict:
+        """Keyword arguments for long-running child processes (llama-server, builds)."""
         return {}
+
+    def run_kwargs(self) -> dict:
+        """Keyword arguments for short helper commands (git, probes)."""
+        return {}
+
+    def adopt_process(self, proc) -> None:
+        """Attach a child process to the platform lifecycle (no-op on POSIX)."""
+        return None
 
     def signal_process(self, proc, sig: str) -> None:
         """Send 'int' / 'term' / 'kill' to a child process (and its tree)."""
@@ -271,12 +288,24 @@ class Platform:
         }
 
     def tools(self) -> dict:
-        names = ["cmake", "ninja", "git", "ccache", "gcc", "g++", "clang", "clang++", "python3", "pkg-config"]
+        names = [
+            "cmake",
+            "ninja",
+            "git",
+            "ccache",
+            "gcc",
+            "g++",
+            "clang",
+            "clang++",
+            "cl",
+            "python3",
+            "pkg-config",
+        ]
         tools = {}
         for name in names:
             path = shutil.which(name) or ""
             version = ""
-            if path:
+            if path and name != "cl":
                 version = tool_version(path, ["--version"])
             tools[name] = {"path": path, "version": version}
         return tools
