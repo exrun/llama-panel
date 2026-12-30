@@ -192,9 +192,9 @@ class MainWindow(QMainWindow):
         gpu = next((g for g in info.get("gpus", []) if g.get("arch")), None)
         if gpu:
             parts.append(gpu["arch"])
-        rocm = (info.get("rocm") or {}).get("version")
-        if rocm:
-            parts.append(f"ROCm {rocm}")
+        rocm = info.get("rocm") or {}
+        if rocm.get("installed") and rocm.get("version"):
+            parts.append(f"ROCm {rocm['version']}")
         if (info.get("vulkan") or {}).get("available"):
             parts.append("Vulkan")
         if info.get("platform") == "darwin" and info.get("gpus"):
@@ -262,15 +262,15 @@ class MainWindow(QMainWindow):
                 return
         lines: list[str] = []
         if missing_base:
-            lines.append("缺少以下基础编译工具：")
-            lines.extend(f"• {entry['label']}" for entry in missing_base)
+            lines.append("以下基础编译工具缺失或不可用：")
+            lines.extend(self._describe_env_entry(entry) for entry in missing_base)
         if optional_missing:
             if lines:
                 lines.append("")
-            lines.append("检测到 GPU，但以下 GPU 后端工具尚未安装（可选）：")
-            lines.extend(f"• {entry['label']}" for entry in optional_missing)
+            lines.append("检测到 GPU，但以下 GPU 后端工具尚未安装或不可用（可选）：")
+            lines.extend(self._describe_env_entry(entry) for entry in optional_missing)
         lines.append("")
-        lines.append("可以在「环境」页查看详情并一键自动安装，安装完成后即可编译 llama.cpp。")
+        lines.append("可以在「环境」页查看详情并一键安装或清理后完整重装，完成后即可编译 llama.cpp。")
         box = QMessageBox(self)
         box.setWindowTitle("环境检查")
         box.setText("检测到编译环境不完整" if missing_base else "检测到 GPU 后端工具尚未安装")
@@ -289,9 +289,25 @@ class MainWindow(QMainWindow):
         if box.clickedButton() is open_button:
             self.show_page("environment")
 
-    def install_tools(self, component_ids: list[str]) -> Job:
+    @staticmethod
+    def _describe_env_entry(entry: dict) -> str:
+        if entry.get("state") == toolchain.STATE_BROKEN:
+            reason = (
+                entry.get("missing_detail") or "；".join(entry.get("problems") or []) or "可用性检测未通过"
+            )
+            text = f"• {entry['label']}（已发现但不完整/不可用：{reason}）"
+        else:
+            text = f"• {entry['label']}（未安装）"
+        if entry.get("recommendation"):
+            text += f"\n   适配建议：{entry['recommendation']}"
+        return text
+
+    def _labels_for(self, component_ids: list[str]) -> list[str]:
         entries = {entry["id"]: entry for entry in toolchain.status(self.info)}
-        labels = [entries.get(component_id, {}).get("label", component_id) for component_id in component_ids]
+        return [entries.get(component_id, {}).get("label", component_id) for component_id in component_ids]
+
+    def install_tools(self, component_ids: list[str]) -> Job:
+        labels = self._labels_for(component_ids)
         job = Job("toolchain", "安装 · " + "、".join(labels))
 
         def work(j: Job) -> None:
@@ -303,6 +319,59 @@ class MainWindow(QMainWindow):
         self.tasks.submit(job, work)
         self.toast("已加入安装队列")
         return job
+
+    def reinstall_tools(self, component_ids: list[str]) -> Job:
+        """Clean panel-managed remnants of broken components and install them from scratch."""
+        labels = self._labels_for(component_ids)
+        job = Job("toolchain", "清理并重装 · " + "、".join(labels))
+
+        def work(j: Job) -> None:
+            info = detect.detect(force=True)
+            info = toolchain.install_and_verify(j, component_ids, info)
+            j.result["info"] = info
+            j.result["installed_labels"] = labels
+
+        self.tasks.submit(job, work)
+        self.toast("已加入清理重装队列")
+        return job
+
+    def remove_tools(self, component_ids: list[str]) -> Job:
+        """Delete panel-managed files of components; they return to the not-installed state."""
+        labels = self._labels_for(component_ids)
+        job = Job("toolchain", "删除 · " + "、".join(labels))
+
+        def work(j: Job) -> None:
+            info = detect.detect(force=True)
+            for component_id in component_ids:
+                toolchain.cleanup_component(component_id, j, info)
+            info = detect.detect(force=True)
+            j.result["info"] = info
+            j.result["removed_labels"] = labels
+            j.add_line("已删除：" + "、".join(labels) + "。该环境已回到「未安装」状态，可重新一键安装。")
+
+        self.tasks.submit(job, work)
+        self.toast("已加入删除队列")
+        return job
+
+    def _prompt_repair(self, failed: list[dict]) -> None:
+        lines = [f"• {item['label']}：{item['detail']}" for item in failed]
+        box = QMessageBox(self)
+        box.setWindowTitle("环境验证未通过")
+        box.setText("安装完成，但环境仍不可用")
+        box.setInformativeText(
+            "以下组件没有通过可用性检测：\n\n"
+            + "\n".join(lines)
+            + "\n\n建议清理残余文件后完整重装；若仍失败，可在「环境」页查看检测结果或查看日志。"
+        )
+        box.setIcon(QMessageBox.Icon.Warning)
+        repair_button = box.addButton("清理残余并完整重装", QMessageBox.ButtonRole.AcceptRole)
+        env_button = box.addButton("打开环境页", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is repair_button:
+            self.reinstall_tools([item["id"] for item in failed])
+        elif box.clickedButton() is env_button:
+            self.show_page("environment")
 
     def _open_config(self) -> None:
         path = config.config_dir()
@@ -370,8 +439,12 @@ class MainWindow(QMainWindow):
             self.subtitle_label.setText(self._subtitle())
         if job.status == "ok":
             if job.kind == "toolchain":
+                removed = job.result.get("removed_labels")
                 labels = "、".join(job.result.get("installed_labels") or [])
-                self.toast(f"工具链已就绪：{labels}" if labels else "工具链安装完成")
+                if removed:
+                    self.toast(f"已删除：{'、'.join(removed)}（可重新一键安装）")
+                else:
+                    self.toast(f"工具链已就绪：{labels}" if labels else "工具链安装完成")
             elif job.kind == "clone":
                 self.toast("官方 llama.cpp 仓库已下载")
             elif job.kind in ("build", "import") and job.result.get("install_id"):
@@ -388,6 +461,9 @@ class MainWindow(QMainWindow):
         elif job.status == "cancelled":
             self.toast(f"已取消 · {job.title}")
         self.refresh_pages()
+        failed_verify = job.result.get("verify_failed")
+        if job.status == "failed" and failed_verify:
+            QTimer.singleShot(0, lambda items=list(failed_verify): self._prompt_repair(items))
 
     def _show_task_log(self) -> None:
         job = self._banner_job

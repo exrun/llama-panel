@@ -22,7 +22,7 @@ from pathlib import Path
 from ..platform import current as current_platform
 from ..platform.base import is_file_safe
 from ..platform.base import run as _run_tool
-from . import detect, downloader
+from . import compat, detect, downloader, rocm_support
 from .tasks import Cancelled, capture, run_command
 
 LABELS = {
@@ -41,6 +41,19 @@ DESCRIPTIONS = {
     "cuda": "NVIDIA 显卡加速（nvcc）",
     "vulkan": "跨厂商 GPU 加速（glslc + Vulkan SDK）",
     "rocm": "AMD 显卡加速（HIP / ROCm）",
+}
+
+STATE_READY = "ready"
+STATE_MISSING = "missing"
+STATE_BROKEN = "broken"
+STATE_UNAVAILABLE = "unavailable"
+
+# Cached downloads that belong to a component (removed when cleaning up a broken install).
+DOWNLOAD_CACHE_PATTERNS = {
+    "cmake": ("cmake-*.zip", "cmake-*.tar.gz"),
+    "git": ("MinGit-*.zip",),
+    "compiler": ("vs_BuildTools.exe",),
+    "vulkan": ("vulkansdk-windows-X64-*.exe",),
 }
 
 CMAKE_ASSET_SUFFIX = {
@@ -217,6 +230,78 @@ def _install_support(component_id: str, key: str, info: dict) -> tuple[bool, str
     return False, "无法自动安装"
 
 
+def _tool_usable(tool: dict) -> bool:
+    """Whether a probed tool is present and passed its usability check.
+
+    Probe dictionaries from the platform layer carry ``ok``; minimal dicts without it (older
+    snapshots, tests) fall back to "path exists".
+    """
+    if not tool or not tool.get("path"):
+        return False
+    if "ok" in tool:
+        return bool(tool.get("ok"))
+    return True
+
+
+def _path_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def managed_component_paths(component_id: str) -> list[Path]:
+    """Panel-owned files/directories for a component (safe to delete before reinstalling)."""
+    managed = current_platform().managed_tools_dir()
+    paths = {
+        "cmake": [managed / "cmake", managed / ".cmake.extract"],
+        "git": [managed / "git", managed / ".git.extract"],
+    }.get(component_id, [])
+    return [Path(path) for path in paths]
+
+
+def download_cache_files(component_id: str) -> list[Path]:
+    patterns = DOWNLOAD_CACHE_PATTERNS.get(component_id, ())
+    if not patterns:
+        return []
+    downloads = current_platform().cache_dir() / "downloads"
+    files: list[Path] = []
+    for pattern in patterns:
+        try:
+            files.extend(p for p in sorted(downloads.glob(pattern)) if p.is_file())
+        except OSError:
+            continue
+    return files
+
+
+def cleanup_component(component_id: str, job=None, info: dict | None = None) -> list[str]:
+    """Remove panel-managed remnants of a component so it can be reinstalled from scratch.
+
+    Only files under the panel data/cache directories are deleted; system-wide installs are left
+    alone (the reinstall runs the installer again to overwrite/repair them).
+    """
+    removed: list[str] = []
+    targets = [*managed_component_paths(component_id), *download_cache_files(component_id)]
+    for target in targets:
+        try:
+            if target.is_dir():
+                shutil.rmtree(target)
+                removed.append(str(target))
+            elif target.is_file():
+                target.unlink()
+                removed.append(str(target))
+        except OSError as exc:
+            if job is not None:
+                job.add_line(f"清理 {target} 失败：{exc}")
+    if job is not None:
+        label = component_label(component_id, _platform_key(info))
+        if removed:
+            job.add_line(f"已清理 {label} 残余文件：" + "、".join(removed))
+        else:
+            job.add_line(f"未发现面板管理的 {label} 残余文件；将重新运行系统安装程序进行覆盖/修复。")
+    return removed
+
+
 def _entry(
     component_id: str,
     key: str,
@@ -228,6 +313,10 @@ def _entry(
     path: str = "",
     version: str = "",
     missing_detail: str = "",
+    broken: bool = False,
+    problems: list[str] | None = None,
+    check: str = "",
+    recommendation: str = "",
 ) -> dict:
     label = component_label(component_id, key)
     installable, install_hint = _install_support(component_id, key, info)
@@ -235,34 +324,58 @@ def _entry(
         # Xcode Command Line Tools include clang, make and git.
         installable, install_hint = _install_support("git", key, info)
     size, admin = _size_admin(component_id, key)
+    problems = list(problems or [])
     if ok:
+        state = STATE_READY
         detail = path
         if version:
             detail = f"{detail} · {version}" if detail else version
+        check = check or "可用性检测通过"
     elif not applicable:
+        state = STATE_UNAVAILABLE
         detail = "未检测到对应硬件，当前不需要"
+        check = "不适用（未检测到对应硬件）"
+    elif broken:
+        state = STATE_BROKEN
+        reason = "；".join(problems) or missing_detail or "安装不完整"
+        detail = f"检测到不完整或不可用的安装：{reason}"
+        check = "可用性检测未通过"
+        if installable:
+            detail += f" · 可清理残余并完整重装（{size}"
+            detail += "，需要管理员权限）" if admin else "，无需管理员权限）"
+        elif install_hint:
+            detail += f" · {install_hint}"
     else:
+        state = STATE_MISSING
         detail = missing_detail or "未安装"
+        check = "未安装（尚未进行可用性检测）"
         if installable:
             detail += f" · 可自动安装（{size}"
             detail += "，需要管理员权限）" if admin else "，无需管理员权限）"
         elif install_hint:
             detail += f" · {install_hint}"
+    removable = any(_path_exists(item) for item in managed_component_paths(component_id))
     return {
         "id": component_id,
         "label": label,
         "description": DESCRIPTIONS.get(component_id, ""),
         "required": required,
         "ok": bool(ok),
+        "state": state,
+        "broken": state == STATE_BROKEN,
         "applicable": bool(applicable),
         "path": path if ok else "",
         "version": version if ok else "",
         "detail": detail,
+        "check": check,
+        "recommendation": recommendation,
+        "problems": problems,
         "missing_detail": missing_detail,
         "installable": bool(installable),
         "install_hint": install_hint,
         "size": size,
         "admin": bool(admin),
+        "removable": removable,
     }
 
 
@@ -274,35 +387,51 @@ def status(info: dict | None = None) -> list[dict]:
     entries: list[dict] = []
 
     git = tools.get("git") or {}
+    git_path = str(git.get("path", "") or "")
+    git_ok = _tool_usable(git)
+    git_broken = bool(git_path and not git_ok)
+    git_problem = str(git.get("error") or "git --version 执行失败")
     entries.append(
         _entry(
             "git",
             key,
             info,
             required=True,
-            ok=bool(git.get("path")),
+            ok=git_ok,
             applicable=True,
-            path=str(git.get("path", "")),
+            path=git_path,
             version=str(git.get("version", "") or ""),
-            missing_detail="未安装",
+            missing_detail=git_problem if git_broken else "未安装",
+            broken=git_broken,
+            problems=[git_problem] if git_broken else [],
+            check="可用性检测通过（git --version）",
         )
     )
 
     cmake = tools.get("cmake") or {}
+    cmake_path = str(cmake.get("path", "") or "")
+    cmake_ok = _tool_usable(cmake)
+    cmake_broken = bool(cmake_path and not cmake_ok)
+    cmake_problem = str(cmake.get("error") or "cmake --version 执行失败")
     entries.append(
         _entry(
             "cmake",
             key,
             info,
             required=True,
-            ok=bool(cmake.get("path")),
+            ok=cmake_ok,
             applicable=True,
-            path=str(cmake.get("path", "")),
+            path=cmake_path,
             version=str(cmake.get("version", "") or ""),
-            missing_detail="未安装",
+            missing_detail=cmake_problem if cmake_broken else "未安装",
+            broken=cmake_broken,
+            problems=[cmake_problem] if cmake_broken else [],
+            check="可用性检测通过（cmake --version 与 Modules 完整）",
         )
     )
 
+    compiler_problems: list[str] = []
+    compiler_detected = False
     if key == "windows":
         msvc = tools.get("msvc") or {}
         cl = tools.get("cl") or {}
@@ -310,49 +439,75 @@ def status(info: dict | None = None) -> list[dict]:
         compiler_version = str(msvc.get("version") or cl.get("version") or "")
         if compiler_version:
             compiler_version = f"MSVC {compiler_version}"
-        compiler_ok = bool(compiler_path)
+        if "ok" in msvc:
+            compiler_ok = bool(compiler_path) and bool(msvc.get("ok"))
+            compiler_error = str(msvc.get("error") or "MSVC 编译器无法运行")
+        elif "ok" in cl:
+            compiler_ok = bool(compiler_path) and bool(cl.get("ok"))
+            compiler_error = str(cl.get("error") or "MSVC 编译器无法运行")
+        else:
+            compiler_ok = bool(compiler_path)
+            compiler_error = "MSVC 编译器无法运行"
+        compiler_detected = bool(compiler_path or msvc.get("install_path") or cl.get("path"))
         compiler_missing = "未找到带 C++ 工具链的 Visual Studio / Build Tools"
+        if compiler_detected and not compiler_ok:
+            compiler_missing = compiler_error
+            compiler_problems = [compiler_error]
+            compiler_path = str(msvc.get("path") or cl.get("path") or msvc.get("install_path") or "")
     elif key == "darwin":
         xcode = tools.get("xcode") or {}
-        compiler_path = str(xcode.get("path", ""))
+        compiler_path = str(xcode.get("path", "") or "")
         compiler_version = ""
-        compiler_ok = bool(compiler_path)
-        compiler_missing = "未安装 Xcode Command Line Tools"
+        compiler_ok = bool(compiler_path) and bool(xcode.get("ok", True))
+        compiler_detected = bool(compiler_path)
+        compiler_missing = str(xcode.get("error") or "未安装 Xcode Command Line Tools")
+        if compiler_detected and not compiler_ok:
+            compiler_problems = [compiler_missing]
     else:
-        c_path = ""
-        cxx_path = ""
-        for name in ("gcc", "clang", "cc"):
-            candidate = (tools.get(name) or {}).get("path")
-            if candidate:
-                c_path = str(candidate)
-                break
-        for name in ("g++", "clang++", "c++"):
-            candidate = (tools.get(name) or {}).get("path")
-            if candidate:
-                cxx_path = str(candidate)
-                break
-        build_path = ""
-        for name in ("make", "ninja"):
-            candidate = (tools.get(name) or {}).get("path")
-            if candidate:
-                build_path = str(candidate)
-                break
-        missing_parts = []
-        if not c_path:
-            missing_parts.append("C 编译器")
-        if not cxx_path:
-            missing_parts.append("C++ 编译器")
-        if not build_path:
-            missing_parts.append("make/ninja")
-        compiler_ok = bool(c_path and cxx_path and build_path)
-        compiler_path = c_path or cxx_path or build_path
+
+        def pick(names):
+            for name in names:
+                tool = tools.get(name) or {}
+                if tool.get("path"):
+                    return tool
+            return {}
+
+        c_tool = pick(("gcc", "clang", "cc"))
+        cxx_tool = pick(("g++", "clang++", "c++"))
+        build_tool = pick(("make", "ninja"))
+        c_ok = _tool_usable(c_tool)
+        cxx_ok = _tool_usable(cxx_tool)
+        build_ok = _tool_usable(build_tool)
+        compiler_ok = c_ok and cxx_ok and build_ok
+        compiler_detected = bool(c_tool or cxx_tool or build_tool)
+        compiler_path = str(c_tool.get("path") or cxx_tool.get("path") or build_tool.get("path") or "")
         compiler_version = ""
         if compiler_ok:
-            driver = cxx_path or c_path
-            compiler_version = str((tools.get("g++") or tools.get("clang++") or {}).get("version") or "")
+            driver = cxx_tool.get("path") or c_tool.get("path")
+            compiler_version = str(
+                (tools.get("g++") or tools.get("clang++") or cxx_tool).get("version") or ""
+            )
             if not compiler_version and driver:
                 compiler_version = Path(driver).name
-        compiler_missing = "缺少 " + "、".join(missing_parts) if missing_parts else "未安装"
+        missing_parts = []
+        for label, tool, good in (
+            ("C 编译器", c_tool, c_ok),
+            ("C++ 编译器", cxx_tool, cxx_ok),
+            ("make/ninja", build_tool, build_ok),
+        ):
+            if not tool.get("path"):
+                missing_parts.append(label)
+            elif not good:
+                compiler_problems.append(f"{label}不可用：{tool.get('error') or '执行失败'}")
+        if compiler_ok:
+            compiler_missing = "未安装"
+        elif missing_parts and not compiler_problems:
+            compiler_missing = "缺少 " + "、".join(missing_parts)
+        else:
+            parts = list(compiler_problems)
+            if missing_parts:
+                parts.append("缺少 " + "、".join(missing_parts))
+            compiler_missing = "；".join(parts)
     entries.append(
         _entry(
             "compiler",
@@ -364,12 +519,16 @@ def status(info: dict | None = None) -> list[dict]:
             path=compiler_path,
             version=compiler_version,
             missing_detail=compiler_missing,
+            broken=bool(compiler_detected and not compiler_ok),
+            problems=compiler_problems,
+            check="可用性检测通过（编译器可正常运行）",
         )
     )
 
     cuda = info.get("cuda") or {}
     cuda_ok = bool(cuda.get("installed"))
     has_nvidia = any(gpu.get("vendor") == "nvidia" for gpu in gpus)
+    cuda_detected = bool(cuda.get("detected") or cuda.get("nvcc") or cuda.get("path"))
     cuda_path = str(cuda.get("nvcc") or cuda.get("path") or "")
     cuda_version = str(cuda.get("version") or "")
     if cuda_ok and cuda.get("arch"):
@@ -377,6 +536,18 @@ def status(info: dict | None = None) -> list[dict]:
         cuda_version += f" · 计算能力 {cuda['arch']}"
     elif cuda_ok and cuda_version:
         cuda_version = f"CUDA {cuda_version}"
+    cuda_problems = []
+    if not cuda_ok and cuda_detected:
+        cuda_problems = [str(cuda.get("error") or "nvcc 无法运行或版本解析失败")]
+    cuda_recommendation = ""
+    if cuda_ok:
+        # nvcc only supports a subset of MSVC versions (Visual Studio 2026 needs CUDA >= 13.2);
+        # surface the mismatch on the environment page even though nvcc itself is usable.
+        cuda_advice = compat.cuda_advice(info)
+        cuda_recommendation = str(cuda_advice.get("advice") or "")
+    cuda_check = "可用性检测通过（nvcc --version）"
+    if cuda_recommendation:
+        cuda_check += "；" + cuda_recommendation
     entries.append(
         _entry(
             "cuda",
@@ -384,21 +555,34 @@ def status(info: dict | None = None) -> list[dict]:
             info,
             required=False,
             ok=cuda_ok,
-            applicable=key in ("windows", "linux") and (cuda_ok or has_nvidia),
+            applicable=key in ("windows", "linux") and (cuda_ok or cuda_detected or has_nvidia),
             path=cuda_path,
             version=cuda_version,
-            missing_detail="未检测到 nvcc（CUDA Toolkit）",
+            missing_detail=cuda_problems[0] if cuda_problems else "未检测到 nvcc（CUDA Toolkit）",
+            broken=bool(cuda_detected and not cuda_ok),
+            problems=cuda_problems,
+            recommendation=cuda_recommendation,
+            check=cuda_check,
         )
     )
 
     vulkan = info.get("vulkan") or {}
-    vulkan_ok = bool(vulkan.get("glslc") and vulkan.get("headers") and vulkan.get("loader"))
+    glslc = str(vulkan.get("glslc") or "")
+    glslc_ok = bool(glslc) and bool(vulkan.get("glslc_ok", True))
+    headers = bool(vulkan.get("headers"))
+    loader = bool(vulkan.get("loader"))
+    vulkan_ok = glslc_ok and headers and loader
+    vulkan_detected = bool(
+        vulkan.get("detected") or glslc or vulkan.get("sdk") or headers or loader or vulkan.get("icds")
+    )
     missing_vulkan = []
-    if not vulkan.get("glslc"):
+    if not glslc:
         missing_vulkan.append("glslc")
-    if not vulkan.get("headers"):
+    elif not glslc_ok:
+        missing_vulkan.append(f"glslc 无法运行（{vulkan.get('glslc_error') or '执行失败'}）")
+    if not headers:
         missing_vulkan.append("Vulkan 头文件")
-    if not vulkan.get("loader"):
+    if not loader:
         missing_vulkan.append("Vulkan loader")
     entries.append(
         _entry(
@@ -407,19 +591,34 @@ def status(info: dict | None = None) -> list[dict]:
             info,
             required=False,
             ok=vulkan_ok,
-            applicable=(key in ("windows", "linux") and (vulkan_ok or bool(gpus)))
-            or (key == "darwin" and vulkan_ok),
+            applicable=(key in ("windows", "linux") and (vulkan_ok or vulkan_detected or bool(gpus)))
+            or (key == "darwin" and (vulkan_ok or vulkan_detected)),
             path=str(vulkan.get("glslc") or vulkan.get("sdk") or ""),
             version="",
             missing_detail="缺少 " + "、".join(missing_vulkan) if missing_vulkan else "未安装",
+            broken=bool(vulkan_detected and not vulkan_ok),
+            problems=missing_vulkan if vulkan_detected and not vulkan_ok else [],
+            check="可用性检测通过（glslc 可运行 + 头文件 + loader）",
         )
     )
 
     rocm = info.get("rocm") or {}
-    rocm_ok = bool(rocm.get("installed"))
+    advice = rocm_support.rocm_advice(info)
+    recommendation = str(advice.get("advice") or "")
+    hip_ok = bool(rocm.get("installed"))
+    rocm_detected = bool(rocm.get("detected") or rocm.get("hipcc") or rocm.get("path") or rocm.get("clang"))
+    rocm_ok = hip_ok and advice.get("compatible") is not False
+    rocm_problems = []
+    if hip_ok and advice.get("compatible") is False:
+        rocm_problems = [str(advice.get("reason") or "当前 ROCm 版本与显卡不匹配")]
+    elif not rocm_ok and rocm_detected:
+        rocm_problems = [str(rocm.get("error") or "hipcc / ROCm 不可用")]
     rocm_version = ""
     if rocm_ok:
         rocm_version = f"ROCm {rocm.get('version') or '已安装'}"
+    rocm_check = "可用性检测通过（hipcc / hipconfig）"
+    if rocm_ok and advice.get("arch"):
+        rocm_check += f"；适配 {advice['arch']}"
     entries.append(
         _entry(
             "rocm",
@@ -428,10 +627,14 @@ def status(info: dict | None = None) -> list[dict]:
             required=False,
             ok=rocm_ok,
             applicable=key in ("windows", "linux")
-            and (rocm_ok or any(gpu.get("vendor") == "amd" for gpu in gpus)),
+            and (rocm_ok or hip_ok or rocm_detected or any(gpu.get("vendor") == "amd" for gpu in gpus)),
             path=str(rocm.get("path", "")),
             version=rocm_version,
-            missing_detail="未检测到 ROCm / hipcc",
+            missing_detail=rocm_problems[0] if rocm_problems else "未检测到 ROCm / hipcc",
+            broken=bool((rocm_detected or hip_ok) and not rocm_ok),
+            problems=rocm_problems,
+            recommendation=recommendation,
+            check=rocm_check,
         )
     )
     return entries
@@ -1124,7 +1327,7 @@ def install_components(job, entries: list[dict], info: dict | None = None) -> No
 
 
 def install_and_verify(job, component_ids: list[str], info: dict | None = None) -> dict:
-    """Install the requested missing components and verify via a fresh detection pass."""
+    """Install the requested components, cleaning broken remnants first, and verify by re-probing."""
     info = info if info is not None else detect.detect(force=True)
     entries = _entries_by_id(info)
     targets: list[dict] = []
@@ -1137,7 +1340,7 @@ def install_and_verify(job, component_ids: list[str], info: dict | None = None) 
         if entry is None:
             continue
         if entry["ok"]:
-            job.add_line(f"{entry['label']} 已安装，跳过。")
+            job.add_line(f"{entry['label']} 已就绪，跳过。")
             continue
         if not entry["installable"]:
             raise ToolchainError(f"无法自动安装 {entry['label']}：{entry['install_hint']}")
@@ -1146,23 +1349,61 @@ def install_and_verify(job, component_ids: list[str], info: dict | None = None) 
     if not targets:
         return info
 
+    broken = [target for target in targets if target.get("state") == STATE_BROKEN]
+    if broken:
+        job.add_line("")
+        job.add_line("检测到不完整或不可用的安装，先清理残余文件…")
+        cleaned = False
+        for target in broken:
+            if cleanup_component(target["id"], job, info):
+                cleaned = True
+        if cleaned:
+            info = detect.detect(force=True)
+            entries = _entries_by_id(info)
+            remaining: list[dict] = []
+            for target in targets:
+                entry = entries.get(target["id"], target)
+                if entry["ok"]:
+                    job.add_line(f"✓ {entry['label']} 清理残余后已可用：{entry['detail']}")
+                    continue
+                if not entry["installable"]:
+                    raise ToolchainError(f"无法自动安装 {entry['label']}：{entry['install_hint']}")
+                remaining.append(entry)
+            targets = remaining
+            if not targets:
+                job.progress = 1.0
+                return info
+
     install_components(job, targets, info)
     job.add_line("")
-    job.add_line("重新检测编译环境…")
+    job.add_line("重新检测编译环境并验证可用性…")
     info2 = detect.detect(force=True)
     entries2 = _entries_by_id(info2)
     still_missing: list[dict] = []
     for target in targets:
-        verified = entries2[target["id"]]
+        verified = entries2.get(target["id"], target)
         if verified["ok"]:
             job.add_line(f"✓ {verified['label']} 已就绪：{verified['detail']}")
         else:
-            job.add_line(f"✗ 仍未检测到 {verified['label']}：{verified['detail']}")
+            job.add_line(
+                f"✗ {verified['label']} 验证未通过：{verified.get('detail') or verified.get('missing_detail')}"
+            )
             still_missing.append(verified)
     if still_missing:
+        job.result["verify_failed"] = [
+            {
+                "id": item["id"],
+                "label": item["label"],
+                "detail": item.get("missing_detail") or item.get("detail") or "不可用",
+                "state": item.get("state", STATE_MISSING),
+            }
+            for item in still_missing
+        ]
         labels = "、".join(
             f"{item['label']}（{item.get('missing_detail') or item['detail']}）" for item in still_missing
         )
-        raise ToolchainError(f"安装完成但仍未检测到：{labels}。请尝试重启面板后重新检测。")
+        raise ToolchainError(
+            f"安装完成但环境仍不可用：{labels}。可清理残余文件后完整重装；若仍失败请重启面板或查看日志。"
+        )
     job.progress = 1.0
     return info2

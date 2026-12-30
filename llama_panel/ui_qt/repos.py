@@ -72,10 +72,22 @@ class ReposPage(QWidget):
         if missing_base:
             warning = widgets.card(spacing=8)
             warning.layout().addWidget(widgets.card_title("编译环境不完整"))
-            names = "、".join(entry["label"] for entry in missing_base)
+            missing = [entry for entry in missing_base if entry.get("state") != toolchain.STATE_BROKEN]
+            broken = [entry for entry in missing_base if entry.get("state") == toolchain.STATE_BROKEN]
+            parts = []
+            if missing:
+                parts.append("缺少（未安装）：" + "、".join(entry["label"] for entry in missing))
+            if broken:
+                parts.append(
+                    "不完整或不可用："
+                    + "、".join(
+                        f"{entry['label']}（{entry.get('missing_detail') or '可用性检测未通过'}）"
+                        for entry in broken
+                    )
+                )
             warning.layout().addWidget(
                 widgets.label(
-                    f"缺少：{names}。可以在「环境」页一键自动安装，安装后即可编译 llama.cpp。",
+                    "；".join(parts) + "。可以在「环境」页一键安装或清理并重装，完成后即可编译 llama.cpp。",
                     "warnText",
                     wrap=True,
                 )
@@ -511,13 +523,24 @@ class ReposPage(QWidget):
             if not entry["installable"]:
                 dialogs.alert(self.win, "缺少 Git", entry["detail"], "warning")
                 return
-            body = (
-                "下载 llama.cpp 仓库需要 Git，当前尚未安装。\n\n"
-                f"• Git：{entry['size']}"
-                + ("，需要管理员权限" if entry["admin"] else "，无需管理员权限")
-                + "\n\n是否自动安装 Git 并继续下载官方仓库？"
-            )
-            if not dialogs.confirm(self.win, "缺少 Git", body, accept_label="安装 Git 并继续"):
+            if entry.get("state") == toolchain.STATE_BROKEN:
+                reason = entry.get("missing_detail") or "可用性检测未通过"
+                body = (
+                    f"下载 llama.cpp 仓库需要 Git，但当前安装不完整或不可用（{reason}）。\n\n"
+                    "将先清理残余文件再完整重新安装 Git"
+                    + ("（需要管理员权限）" if entry["admin"] else "（无需管理员权限）")
+                    + "，完成后自动继续下载官方仓库。"
+                )
+                label = "清理重装 Git 并继续"
+            else:
+                body = (
+                    "下载 llama.cpp 仓库需要 Git，当前尚未安装。\n\n"
+                    f"• Git：{entry['size']}"
+                    + ("，需要管理员权限" if entry["admin"] else "，无需管理员权限")
+                    + "\n\n是否自动安装 Git 并继续下载官方仓库？"
+                )
+                label = "安装 Git 并继续"
+            if not dialogs.confirm(self.win, "缺少 Git", body, accept_label=label):
                 return
             install_ids = ["git"]
         target = gitrepo.default_clone_path()
@@ -612,15 +635,24 @@ class ReposPage(QWidget):
                 )
                 dialogs.alert(self.win, "缺少编译工具", body, "warning")
                 return
-            lines = [
-                f"• {entry['label']}：{entry['size']}"
-                + ("，需要管理员权限" if entry["admin"] else "，无需管理员权限")
-                for entry in missing
-            ]
+            lines = []
+            for entry in missing:
+                if entry.get("state") == toolchain.STATE_BROKEN:
+                    reason = entry.get("missing_detail") or "可用性检测未通过"
+                    lines.append(
+                        f"• {entry['label']}：检测到不完整或不可用的安装（{reason}），"
+                        "将先清理残余文件再完整重装"
+                        + ("（需要管理员权限）" if entry["admin"] else "（无需管理员权限）")
+                    )
+                else:
+                    lines.append(
+                        f"• {entry['label']}：{entry['size']}"
+                        + ("，需要管理员权限" if entry["admin"] else "，无需管理员权限")
+                    )
             body = (
-                f"编译「{profile['name']}」需要以下工具，当前尚未安装：\n\n"
+                f"编译「{profile['name']}」需要以下工具，当前缺失或不可用：\n\n"
                 + "\n".join(lines)
-                + "\n\n确认后将自动下载并安装，安装完成后自动继续编译。"
+                + "\n\n确认后将自动安装/重装并验证可用性，完成后自动继续编译。"
             )
             if not dialogs.confirm(self.win, "缺少编译工具", body, accept_label="安装并继续"):
                 return

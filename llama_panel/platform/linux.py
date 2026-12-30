@@ -66,7 +66,9 @@ class LinuxPlatform(PosixPlatform):
         return total
 
     def _amd_gfx(self) -> list[dict]:
-        rc, out = run(["rocminfo"], 15)
+        # GUI processes often lack /opt/rocm/bin in PATH, so resolve rocminfo from ROCm roots first.
+        rocminfo = self._rocm_bin_tool("rocminfo") or "rocminfo"
+        rc, out = run([rocminfo], 15)
         if rc != 0:
             return []
         gpus: list[dict] = []
@@ -156,19 +158,48 @@ class LinuxPlatform(PosixPlatform):
         return super().tools()
 
     def vulkan(self) -> dict:
-        icds = sorted(glob.glob("/usr/share/vulkan/icd.d/*.json"))
-        loader = glob.glob("/usr/lib/x86_64-linux-gnu/libvulkan.so*") + glob.glob("/usr/lib/libvulkan.so*")
+        icds = sorted(
+            set(
+                glob.glob("/usr/share/vulkan/icd.d/*.json")
+                + glob.glob("/usr/local/share/vulkan/icd.d/*.json")
+                + glob.glob("/etc/vulkan/icd.d/*.json")
+            )
+        )
+        loader: list[str] = []
+        for pattern in (
+            "/usr/lib/x86_64-linux-gnu/libvulkan.so*",
+            "/usr/lib/aarch64-linux-gnu/libvulkan.so*",
+            "/usr/lib64/libvulkan.so*",
+            "/usr/lib/libvulkan.so*",
+            "/usr/local/lib/libvulkan.so*",
+            "/usr/local/lib64/libvulkan.so*",
+        ):
+            loader.extend(glob.glob(pattern))
         glslc = shutil.which("glslc") or ""
         if not glslc:
             for candidate in ("/usr/bin/glslc", "/usr/local/bin/glslc"):
                 if is_file_safe(candidate):
                     glslc = candidate
                     break
-        headers = Path("/usr/include/vulkan/vulkan.h").exists()
+        headers = any(
+            is_file_safe(path)
+            for path in ("/usr/include/vulkan/vulkan.h", "/usr/local/include/vulkan/vulkan.h")
+        )
+        glslc_ok = False
+        glslc_error = ""
+        if glslc:
+            rc_g, out_g = run([glslc, "--version"], 8)
+            lowered = out_g.lower()
+            glslc_ok = rc_g == 0 and any(word in lowered for word in ("shaderc", "glslc", "glslang"))
+            if not glslc_ok:
+                glslc_error = out_g.strip().splitlines()[0] if out_g.strip() else f"退出码 {rc_g}"
         return {
-            "available": bool(icds and loader and glslc and headers),
+            "available": bool(icds and loader and glslc_ok and headers),
+            "detected": bool(icds or loader or glslc or headers),
             "icds": [Path(p).stem for p in icds],
             "loader": bool(loader),
             "headers": headers,
             "glslc": glslc,
+            "glslc_ok": glslc_ok,
+            "glslc_error": glslc_error,
         }

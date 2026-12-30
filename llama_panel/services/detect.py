@@ -91,10 +91,15 @@ def summary_lines(info: dict | None = None) -> list[str]:
         lines.append("Metal：可用（macOS 默认后端）" if gpus else "Metal：未检测到 GPU")
     else:
         rocm = info.get("rocm") or {}
-        lines.append(
-            f"ROCm：{rocm.get('version') or '未安装'}"
-            + (f"（{rocm.get('path')}）" if rocm.get("path") else "")
-        )
+        if rocm.get("installed"):
+            lines.append(
+                f"ROCm：{rocm.get('version') or '已安装'}"
+                + (f"（{rocm.get('path')}）" if rocm.get("path") else "")
+            )
+        elif rocm.get("detected"):
+            lines.append(f"ROCm：已发现但不完整或不可用（{rocm.get('error') or '验证未通过'}）")
+        else:
+            lines.append("ROCm：未安装")
         cuda = info.get("cuda") or {}
         if cuda.get("installed"):
             lines.append(f"CUDA：{cuda.get('version') or '已安装'}")

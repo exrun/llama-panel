@@ -10,7 +10,7 @@
 
 ## 功能
 
-- **环境检查**：启动时及「环境」页自动检测 Git、CMake、C/C++ 编译器和 GPU 工具链。缺失项会显示下载大小与「安装」按钮，一键自动下载安装，无需手敲命令。
+- **环境检查**：启动时及「环境」页自动检测 Git、CMake、C/C++ 编译器和 GPU 工具链，并实际验证每个环境是否可用（运行 `--version`、检查 CMake Modules、`cl.exe`/MSVC 头文件、`nvcc`、`glslc`、`hipcc`）。每个组件展示安装状态——*已就绪*、*未安装*、*不完整/不可用* 或 *不适用*——以及可用性检测结果：未安装项显示下载大小与「一键安装」；不完整或不可用的安装（例如 CMake 解压中断）会标记为「不完整」并提供「清理并重装」（先清理残余文件与下载缓存再完整重装）。面板自己安装的 CMake/MinGit 可「删除」回到未安装状态；在面板外删除工具后点「重新检测」即可更新状态。ROCm / HIP SDK 会扫描所有已安装版本（含 `C:\Program Files\AMD\ROCm\<版本>`、`/opt/rocm-*`），并**按显卡 gfx 架构给出该装哪个 ROCm 版本的建议**（例如 RDNA4 RX 9000 需 ROCm 6.4+、gfx1030 在 Windows 仅支持到 HIP SDK 6.x、Polaris 不支持 ROCm 5.x+），已装版本不匹配显卡时会标记为不兼容。
 - **仓库**：点击「下载官方仓库」自动浅克隆最新 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) 到 `~/llama.cpp` 并添加到面板；也可以注册已有 git 仓库。获取更新后显示领先 / 落后 / 分叉与未提交修改；支持快进、切换 tag/commit 并锁定、回滚。
 - **构建**：按硬件生成构建配置（ROCm/HIP、Vulkan、CUDA、CPU，macOS 为 Metal），一键「编译并安装」，流式日志、可取消、失败时给出诊断提示。若缺少编译工具（Git、CMake、MSVC Build Tools、CUDA Toolkit、Vulkan SDK 等），会先提示确认并自动安装，安装完成后自动继续编译。Windows 上自动使用 Visual Studio 生成器、`--config Release` 与探测到的 CUDA 架构。
 - **版本**：每次构建安装为独立版本目录（`bin/` + 动态库），也可以导入现成的二进制目录（例如下载的 Vulkan 预编译包）。

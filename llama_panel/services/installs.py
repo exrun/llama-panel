@@ -18,9 +18,12 @@ def _bin(bindir: Path, name: str) -> Path:
     return bindir / (name + current_platform().exe_suffix())
 
 
-def _runtime_env(bindir: Path) -> dict:
+def _runtime_env(bindir: Path, extra: dict | None = None) -> dict:
     env = os.environ.copy()
     current_platform().prepend_lib_path(env, bindir)
+    for key, value in (extra or {}).items():
+        if key and value not in (None, ""):
+            env[str(key)] = str(value)
     return env
 
 
@@ -31,7 +34,7 @@ def find_bindir(root: Path) -> Path | None:
     return None
 
 
-def probe(path: str | Path) -> dict:
+def probe(path: str | Path, runtime_env: dict | None = None) -> dict:
     root = Path(path)
     if not root.is_dir():
         return {"error": f"目录不存在：{root}"}
@@ -39,7 +42,7 @@ def probe(path: str | Path) -> dict:
     if not bindir:
         return {"error": "目录里没有 llama-server 或 llama-cli"}
 
-    env = _runtime_env(bindir)
+    env = _runtime_env(bindir, runtime_env)
     tool = _bin(bindir, "llama-cli")
     if not tool.is_file():
         tool = _bin(bindir, "llama-server")
@@ -186,4 +189,6 @@ def bin_path(install: dict, mode: str = "server") -> Path | None:
 
 def env_for(install: dict) -> dict:
     bindir = Path(install.get("bindir") or install.get("path", ""))
-    return _runtime_env(bindir)
+    # Builds for an unsupported gfx target (e.g. gfx806 built as gfx803) record the runtime
+    # override (HSA_OVERRIDE_GFX_VERSION) in their manifest; apply it whenever the install runs.
+    return _runtime_env(bindir, install.get("runtime_env"))

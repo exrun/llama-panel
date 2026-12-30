@@ -203,7 +203,8 @@ def test_environment_page_lists_tools_and_install_buttons(qapp, tmp_path):
         assert "Git" in texts
         assert "CMake" in texts
         assert "C/C++ 编译器" in texts
-        assert "安装" in texts
+        assert "一键安装" in texts
+        assert "未安装" in texts
     finally:
         win.close()
 
@@ -639,3 +640,250 @@ def test_cli_arg_parsing_and_version(capsys):
     assert _parse_args(["--version"])["version"] is True
     assert main(["--version"]) == 0
     assert f"llama-panel {__version__}" in capsys.readouterr().out
+
+
+def test_environment_page_shows_broken_state_and_repair_action(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QPushButton
+
+    from llama_panel.ui_qt import environment as env_ui
+
+    cfg, *_ = _make_cfg(tmp_path)
+    win = _make_window(qapp, cfg)
+    try:
+        broken = dict(INFO)
+        broken["tools"] = {
+            "git": {"path": "/usr/bin/git", "version": "git version 2.43", "ok": True},
+            "cmake": {
+                "path": "/opt/cmake/bin/cmake",
+                "version": "",
+                "ok": False,
+                "error": "缺少 CMake Modules 文件（安装不完整）",
+            },
+            "gcc": {"path": "/usr/bin/gcc", "version": "gcc 13", "ok": True},
+            "g++": {"path": "/usr/bin/g++", "version": "g++ 13", "ok": True},
+            "make": {"path": "/usr/bin/make", "version": "make 4.4", "ok": True},
+        }
+        win.info = broken
+        page = win.pages["environment"]
+        page.refresh()
+        texts = _collect_texts(page)
+        assert "不完整" in texts
+        assert "清理并重装" in texts
+        assert "清理残余并完整重装" in texts
+        assert any("可用性检测未通过" in text for text in texts)
+        assert any("CMake Modules" in text for text in texts)
+        calls = []
+        monkeypatch.setattr(env_ui.dialogs, "confirm", lambda *a, **k: True)
+        monkeypatch.setattr(win, "reinstall_tools", lambda ids: calls.append(ids))
+        button = next(b for b in page.findChildren(QPushButton) if b.text() == "清理并重装")
+        button.click()
+        assert calls == [["cmake"]]
+    finally:
+        win.close()
+
+
+def test_environment_page_delete_for_managed_tools(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QPushButton
+
+    from llama_panel.platform import current as current_platform
+    from llama_panel.ui_qt import environment as env_ui
+
+    cfg, *_ = _make_cfg(tmp_path)
+    win = _make_window(qapp, cfg)
+    try:
+        platform = current_platform()
+        managed = platform.managed_tools_dir() / "cmake" / "bin"
+        managed.mkdir(parents=True)
+        exe = managed / ("cmake.exe" if platform.exe_suffix() else "cmake")
+        exe.write_text("", encoding="utf-8")
+        ready = dict(INFO)
+        ready["tools"] = {
+            "git": {"path": "/usr/bin/git", "version": "git version 2.43", "ok": True},
+            "cmake": {"path": str(exe), "version": "cmake version 4.5.2", "ok": True},
+            "gcc": {"path": "/usr/bin/gcc", "version": "gcc 13", "ok": True},
+            "g++": {"path": "/usr/bin/g++", "version": "g++ 13", "ok": True},
+            "make": {"path": "/usr/bin/make", "version": "make 4.4", "ok": True},
+        }
+        win.info = ready
+        page = win.pages["environment"]
+        page.refresh()
+        texts = _collect_texts(page)
+        assert "已就绪" in texts
+        assert "删除" in texts
+        calls = []
+        monkeypatch.setattr(env_ui.dialogs, "confirm", lambda *a, **k: True)
+        monkeypatch.setattr(win, "remove_tools", lambda ids: calls.append(ids))
+        button = next(b for b in page.findChildren(QPushButton) if b.text() == "删除")
+        button.click()
+        assert calls == [["cmake"]]
+    finally:
+        win.close()
+
+
+def test_remove_tools_job_cleans_managed_files_and_returns_to_installable(qapp, tmp_path, monkeypatch):
+    from llama_panel.platform import current as current_platform
+    from llama_panel.services import toolchain
+    from llama_panel.ui_qt import window as window_ui
+
+    cfg, *_ = _make_cfg(tmp_path)
+    win = _make_window(qapp, cfg)
+    try:
+        platform = current_platform()
+        managed = platform.managed_tools_dir() / "cmake"
+        exe = managed / "bin" / ("cmake.exe" if platform.exe_suffix() else "cmake")
+        exe.parent.mkdir(parents=True)
+        exe.write_text("", encoding="utf-8")
+
+        info_ready = dict(INFO)
+        info_ready["tools"] = {
+            "git": {"path": "/usr/bin/git", "version": "git version 2.43", "ok": True},
+            "cmake": {"path": str(exe), "version": "cmake version 4.5.2", "ok": True},
+            "gcc": {"path": "/usr/bin/gcc", "version": "gcc 13", "ok": True},
+            "g++": {"path": "/usr/bin/g++", "version": "g++ 13", "ok": True},
+            "make": {"path": "/usr/bin/make", "version": "make 4.4", "ok": True},
+        }
+        win.info = info_ready
+        calls = []
+
+        def fake_detect(force=False):
+            calls.append(force)
+            if managed.exists():
+                return info_ready
+            after = dict(INFO)
+            after["tools"] = dict(info_ready["tools"])
+            after["tools"].pop("cmake")
+            return after
+
+        monkeypatch.setattr(window_ui.detect, "detect", fake_detect)
+        job = win.remove_tools(["cmake"])
+        assert job.kind == "toolchain"
+        assert _pump(qapp, lambda: job.status in ("ok", "failed"), timeout=10)
+        assert job.status == "ok"
+        assert not managed.exists()
+        assert calls and all(calls)
+        assert job.result["removed_labels"] == ["CMake"]
+        # Wait for the window timer to apply the job's fresh detection result.
+        assert _pump(qapp, lambda: win.info.get("tools", {}).get("cmake") is None, timeout=5)
+        cmake = next(entry for entry in toolchain.status(win.info) if entry["id"] == "cmake")
+        assert cmake["state"] == "missing"
+        assert cmake["ok"] is False and cmake["installable"] is True
+    finally:
+        win.close()
+
+
+def test_verify_failure_prompts_clean_reinstall(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from llama_panel.services.tasks import Job
+    from llama_panel.ui_qt import window as window_ui
+
+    cfg, *_ = _make_cfg(tmp_path)
+    win = _make_window(qapp, cfg)
+    try:
+        calls = []
+
+        class FakeBox:
+            Icon = QMessageBox.Icon
+            ButtonRole = QMessageBox.ButtonRole
+
+            def __init__(self, parent=None):
+                self.buttons = {}
+
+            def setWindowTitle(self, text):
+                calls.append(("title", text))
+
+            def setText(self, text):
+                calls.append(("text", text))
+
+            def setInformativeText(self, text):
+                calls.append(("info", text))
+
+            def setIcon(self, icon):
+                pass
+
+            def addButton(self, text, role):
+                button = object()
+                self.buttons[text] = button
+                return button
+
+            def exec(self):
+                return 0
+
+            def clickedButton(self):
+                return self.buttons.get("清理残余并完整重装")
+
+        monkeypatch.setattr(window_ui, "QMessageBox", FakeBox)
+        monkeypatch.setattr(window_ui.detect, "refresh_tools", lambda info: info)
+        reinstall = []
+        monkeypatch.setattr(win, "reinstall_tools", lambda ids: reinstall.append(ids))
+        failed = [
+            {
+                "id": "cmake",
+                "label": "CMake",
+                "detail": "缺少 CMake Modules 文件（安装不完整）",
+                "state": "broken",
+            }
+        ]
+        win._prompt_repair(failed)
+        assert any("环境仍不可用" in str(value) for _key, value in calls)
+        assert any("缺少 CMake Modules 文件" in str(value) for _key, value in calls)
+        assert reinstall == [["cmake"]]
+
+        prompted = []
+        monkeypatch.setattr(win, "_prompt_repair", lambda items: prompted.append(items))
+        job = Job("toolchain", "安装 · CMake")
+        job.status = "failed"
+        job.error = "安装完成但环境仍不可用"
+        job.result["verify_failed"] = failed
+        win._seen_jobs.add(id(job))
+        win._handle_job_finished(job)
+        assert _pump(qapp, lambda: prompted, timeout=2)
+        assert prompted and prompted[0][0]["id"] == "cmake"
+    finally:
+        win.close()
+
+
+def test_environment_page_shows_gpu_aware_rocm_recommendation(qapp, tmp_path):
+    cfg, *_ = _make_cfg(tmp_path)
+    win = _make_window(qapp, cfg)
+    try:
+        info = dict(INFO)
+        info["platform"] = "windows"
+        info["gpus"] = [{"vendor": "amd", "name": "AMD Radeon RX 9070 XT", "arch": ""}]
+        info["tools"] = {
+            "git": {"path": "C:/git.exe", "version": "git version 2.43", "ok": True},
+            "cmake": {"path": "C:/cmake.exe", "version": "cmake version 4.5.2", "ok": True},
+            "msvc": {"path": "C:/cl.exe", "version": "19.51", "ok": True},
+        }
+        win.info = info
+        page = win.pages["environment"]
+        page.refresh()
+        texts = _collect_texts(page)
+        assert any("适配建议" in text and "6.4" in text for text in texts)
+        assert any("ROCm / HIP SDK" in text for text in texts)
+    finally:
+        win.close()
+
+
+def test_describe_env_entry_includes_rocm_recommendation(qapp):
+    from llama_panel.ui_qt.window import MainWindow
+
+    text = MainWindow._describe_env_entry(
+        {
+            "label": "ROCm / HIP SDK",
+            "state": "missing",
+            "recommendation": "RDNA4（RX 9070，gfx1201）需要 ROCm 6.4+，不支持 ROCm 5.7。",
+        }
+    )
+    assert "未安装" in text
+    assert "适配建议" in text and "6.4" in text
+
+    broken = MainWindow._describe_env_entry(
+        {
+            "label": "ROCm / HIP SDK",
+            "state": "broken",
+            "missing_detail": "当前 ROCm 5.7 过旧：gfx1201 需要 ROCm 6.4 及以上",
+            "recommendation": "RDNA4 需要 ROCm 6.4+",
+        }
+    )
+    assert "不完整/不可用" in broken and "6.4" in broken and "适配建议" in broken

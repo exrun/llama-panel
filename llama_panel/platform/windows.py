@@ -15,7 +15,7 @@ import subprocess
 import threading
 from pathlib import Path
 
-from .base import Platform, _list_dir_safe, first_line, is_dir_safe, is_file_safe, run
+from .base import Platform, _list_dir_safe, first_line, is_dir_safe, is_file_safe, run, version_numbers
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -29,6 +29,23 @@ VS_GENERATORS = {
     16: "Visual Studio 16 2019",
     15: "Visual Studio 15 2017",
 }
+
+
+def msvc_version_from_output(output: str) -> str:
+    """Extract the MSVC compiler version from ``cl.exe`` output.
+
+    ``cl.exe`` without arguments prints the banner to stderr ("Microsoft (R) C/C++ Optimizing
+    Compiler Version 19.44.35207 for x64") and the usage text to stdout, and its exit code
+    differs between toolset versions (often non-zero because no source file was given). Only the
+    banner/version matters, not the exit code or the localized usage text.
+    """
+    text = output or ""
+    match = re.search(r"Version\s+(\d+\.\d+\.\d+)", text, re.I)
+    if match:
+        return match.group(1)
+    # Localized banners still contain the numeric compiler version (e.g. 19.44.35207).
+    match = re.search(r"\b(\d{2}\.\d{2}\.\d{4,5})\b", text)
+    return match.group(1) if match else ""
 
 
 def visual_studio_generators(versions: list[str]) -> list[str]:
@@ -271,6 +288,18 @@ class WindowsPlatform(Platform):
             gpus.append({"vendor": vendor, "name": name, "arch": "", "vram_gib": 0, "source": "cim"})
         return gpus
 
+    def _amd_gfx_arch(self) -> str:
+        """Ask HIP SDK tools for the target gfx id (Windows has no rocminfo/lspci)."""
+        for name in ("amdgpu-arch", "hipInfo"):
+            tool = self._rocm_bin_tool(name)
+            if not tool:
+                continue
+            rc, out = run([tool], 10)
+            match = re.search(r"gfx[0-9a-f]+[a-z]*", out.lower())
+            if rc == 0 and match:
+                return match.group(0)
+        return ""
+
     def gpus(self) -> list[dict]:
         nvidia = self.nvidia_gpus()
         gpus = list(nvidia)
@@ -280,6 +309,12 @@ class WindowsPlatform(Platform):
             if any(known and (known in lowered or lowered in known) for known in covered):
                 continue
             gpus.append(gpu)
+        amd = [gpu for gpu in gpus if gpu.get("vendor") == "amd" and not gpu.get("arch")]
+        if amd:
+            arch = self._amd_gfx_arch()
+            if arch:
+                for gpu in amd:
+                    gpu["arch"] = arch
         return gpus
 
     # -- tools / environment -------------------------------------------------
@@ -341,6 +376,12 @@ class WindowsPlatform(Platform):
             if is_dir_safe(vulkan_root):
                 for child in sorted(_list_dir_safe(vulkan_root), reverse=True):
                     extra.append(child / "Bin")
+        for rocm_root in (program_files / "AMD" / "ROCm", program_files_x86 / "AMD" / "ROCm"):
+            if is_dir_safe(rocm_root):
+                children = [child for child in _list_dir_safe(rocm_root) if is_dir_safe(child)]
+                children.sort(key=lambda path: version_numbers(path.name), reverse=True)
+                for child in children:
+                    extra.append(child / "bin")
         current = os.environ.get("PATH", "")
         parts = [str(p) for p in extra if is_dir_safe(p)]
         parts.extend(self._registry_path_entries())
@@ -370,7 +411,15 @@ class WindowsPlatform(Platform):
         return ""
 
     def _probe_msvc(self, vswhere: str) -> dict:
-        info = {"path": "", "version": "", "install_path": "", "generator": "", "generators": []}
+        info = {
+            "path": "",
+            "version": "",
+            "install_path": "",
+            "generator": "",
+            "generators": [],
+            "ok": False,
+            "error": "",
+        }
         if not vswhere:
             return info
         base_args = [vswhere, "-products", "*", "-requires", VS_REQUIREMENT]
@@ -385,10 +434,31 @@ class WindowsPlatform(Platform):
         info["install_path"] = install_path
         if candidates:
             cl = candidates[-1]
+            toolset = cl.parents[3]
             info["path"] = str(cl)
-            info["version"] = cl.parents[3].name
+            info["version"] = toolset.name
+            # Verify the compiler actually runs and the C++ headers exist: a partial Build
+            # Tools install can leave cl.exe behind while still being unusable. `cl.exe` prints
+            # its banner to stderr and localized usage text to stdout, and may exit non-zero
+            # when invoked without input files, so judge usability by the banner, not rc.
+            rc_cl, out_cl = run([str(cl)], 10)
+            cl_version = msvc_version_from_output(out_cl)
+            if not cl_version and rc_cl not in (124, 126, 127):
+                rc_cl, out_cl = run([str(cl), "/?"], 10)
+                cl_version = msvc_version_from_output(out_cl)
+            if cl_version:
+                info["version"] = cl_version
+            if rc_cl in (124, 126, 127):
+                info["error"] = "cl.exe 无法启动（文件不完整、缺少依赖或执行超时）"
+            elif not cl_version:
+                info["error"] = "cl.exe 输出异常（未识别到 MSVC 编译器版本）"
+            elif not is_file_safe(toolset / "include" / "vcruntime.h"):
+                info["error"] = "缺少 MSVC 头文件 vcruntime.h（C++ 工具链不完整）"
+            else:
+                info["ok"] = True
         else:
             info["path"] = install_path
+            info["error"] = "未找到 cl.exe（C++ 工具链不完整）"
         # CMake's "Visual Studio 17 2022" generator only accepts VS 17 instances that have the
         # C++ toolset; machines with only VS 18 Build Tools (2026) need the matching generator.
         rc_ver, out_ver = run([*base_args, "-all", "-property", "installationVersion"], 20)
@@ -432,7 +502,14 @@ class WindowsPlatform(Platform):
                 arch = gpu["arch"]
                 break
         if not nvcc:
-            return {"installed": False, "nvcc": "", "version": "", "arch": arch}
+            return {
+                "installed": False,
+                "detected": False,
+                "nvcc": "",
+                "version": "",
+                "arch": arch,
+                "error": "",
+            }
         root = Path(nvcc).parent.parent
         self._prepend_env_path([Path(nvcc).parent])
         if not os.environ.get("CUDA_PATH") or not is_dir_safe(os.environ["CUDA_PATH"]):
@@ -447,17 +524,47 @@ class WindowsPlatform(Platform):
                 os.environ[versioned] = str(root)
         rc, out = run([nvcc, "--version"], 10)
         version = ""
+        ok = False
         if rc == 0:
             match = re.search(r"release (\d+\.\d+)", out)
             if match:
                 version = match.group(1)
+                ok = True
+        error = ""
+        if not ok:
+            error = first_line(out) or f"nvcc 无法运行（退出码 {rc}）"
         return {
-            "installed": True,
+            "installed": ok,
+            "detected": True,
             "nvcc": nvcc,
             "version": version,
             "arch": arch,
             "path": str(root),
+            "error": "" if ok else error,
         }
+
+    def rocm(self) -> dict:
+        self._refresh_environment_path()
+        return super().rocm()
+
+    def _rocm_roots(self) -> list[Path]:
+        """AMD HIP SDK installs to <Program Files>\\AMD\\ROCm\\<version> (e.g. ...\\ROCm\\5.7)."""
+        roots: list[Path] = []
+        for env_name in ("HIP_PATH", "HIP_DIR", "ROCM_PATH"):
+            value = os.environ.get(env_name)
+            if value:
+                roots.append(Path(os.path.expandvars(value)))
+        for env_name in ("ProgramFiles", "ProgramFiles(x86)"):
+            base = os.environ.get(env_name)
+            if not base:
+                continue
+            sdk_root = Path(base) / "AMD" / "ROCm"
+            if not is_dir_safe(sdk_root):
+                continue
+            children = [child for child in _list_dir_safe(sdk_root) if is_dir_safe(child)]
+            children.sort(key=lambda path: version_numbers(path.name), reverse=True)
+            roots.extend(children)
+        return roots
 
     def _vulkan_sdk_roots(self) -> list[Path]:
         """LunarG's default install root is C:\\VulkanSDK\\<version> (not Program Files)."""
@@ -501,11 +608,22 @@ class WindowsPlatform(Platform):
         loader = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "vulkan-1.dll"
         loader_ok = is_file_safe(loader)
         headers = bool(sdk_dir is not None and is_file_safe(sdk_dir / "Include" / "vulkan" / "vulkan.h"))
+        glslc_ok = False
+        glslc_error = ""
+        if glslc:
+            rc_g, out_g = run([glslc, "--version"], 8)
+            lowered = out_g.lower()
+            glslc_ok = rc_g == 0 and any(word in lowered for word in ("shaderc", "glslc", "glslang"))
+            if not glslc_ok:
+                glslc_error = first_line(out_g) or f"退出码 {rc_g}"
         return {
-            "available": bool(glslc and loader_ok and headers),
+            "available": bool(glslc_ok and loader_ok and headers),
+            "detected": bool(sdk_dir is not None or glslc or loader_ok or headers),
             "icds": [],
             "loader": loader_ok,
             "headers": headers,
             "glslc": glslc,
+            "glslc_ok": glslc_ok,
+            "glslc_error": glslc_error,
             "sdk": str(sdk_dir) if sdk_dir is not None else "",
         }

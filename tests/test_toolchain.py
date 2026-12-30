@@ -390,3 +390,273 @@ def test_github_assets_falls_back_to_bundled_release(monkeypatch):
 def test_ps_quote_escapes_single_quotes():
     assert toolchain._ps_quote("C:/Program Files/x") == "'C:/Program Files/x'"
     assert toolchain._ps_quote("it's") == "'it''s'"
+
+
+def test_partial_cmake_install_is_broken_not_ready():
+    info = _linux_info(
+        tools={
+            "git": _tool("/usr/bin/git", "git 2.43"),
+            "cmake": {
+                "path": "/opt/cmake/bin/cmake",
+                "version": "",
+                "ok": False,
+                "error": "缺少 CMake Modules 文件（安装不完整）",
+            },
+            "gcc": _tool("/usr/bin/gcc", "gcc 13"),
+            "g++": _tool("/usr/bin/g++", "g++ 13"),
+            "make": _tool("/usr/bin/make", "make 4.4"),
+        }
+    )
+    entries = {entry["id"]: entry for entry in toolchain.status(info)}
+    cmake = entries["cmake"]
+    assert cmake["ok"] is False
+    assert cmake["state"] == "broken" and cmake["broken"] is True
+    assert cmake["installable"] is True
+    assert cmake["check"] == "可用性检测未通过"
+    assert "不完整或不可用" in cmake["detail"]
+    assert "缺少 CMake Modules 文件" in cmake["detail"]
+    assert "清理残余并完整重装" in cmake["detail"]
+    # Build flows see the broken entry as missing/not usable.
+    assert [entry["id"] for entry in toolchain.missing_for_profile({"backend": "cpu"}, info)] == ["cmake"]
+
+
+def test_ready_tools_report_usability_check():
+    info = _linux_info(
+        tools={
+            "git": {"path": "/usr/bin/git", "version": "git version 2.43", "ok": True, "error": ""},
+            "cmake": {"path": "/usr/bin/cmake", "version": "cmake version 4.5.2", "ok": True, "error": ""},
+            "gcc": {"path": "/usr/bin/gcc", "version": "gcc 13", "ok": True, "error": ""},
+            "g++": {"path": "/usr/bin/g++", "version": "g++ 13", "ok": True, "error": ""},
+            "make": {"path": "/usr/bin/make", "version": "make 4.4", "ok": True, "error": ""},
+        }
+    )
+    entries = {entry["id"]: entry for entry in toolchain.status(info)}
+    for key in ("git", "cmake", "compiler"):
+        assert entries[key]["state"] == "ready"
+        assert entries[key]["ok"] is True
+        assert "可用性检测通过" in entries[key]["check"]
+
+
+def test_broken_git_compiler_cuda_and_vulkan_states(monkeypatch):
+    monkeypatch.setattr(toolchain, "_winget_path", lambda: "C:/winget.exe")
+    info = {
+        "platform": "windows",
+        "gpus": [{"vendor": "nvidia", "name": "RTX", "arch": "86"}],
+        "rocm": {},
+        "tools": {
+            "git": {"path": "C:/git.exe", "version": "", "ok": False, "error": "退出码 127"},
+            "cmake": {"path": "C:/cmake.exe", "version": "cmake version 4.5.2", "ok": True, "error": ""},
+            "msvc": {
+                "path": "C:/VS/cl.exe",
+                "version": "14.51",
+                "install_path": "C:/VS",
+                "ok": False,
+                "error": "cl.exe 无法运行（退出码 193）",
+            },
+        },
+        "cuda": {
+            "installed": False,
+            "detected": True,
+            "nvcc": "C:/CUDA/bin/nvcc.exe",
+            "error": "nvcc 无法运行（退出码 1）",
+        },
+        "vulkan": {
+            "glslc": "C:/VulkanSDK/1.4.370.0/Bin/glslc.exe",
+            "glslc_ok": False,
+            "glslc_error": "退出码 1",
+            "headers": True,
+            "loader": True,
+            "detected": True,
+        },
+    }
+    entries = {entry["id"]: entry for entry in toolchain.status(info)}
+    assert entries["git"]["state"] == "broken" and "退出码 127" in entries["git"]["detail"]
+    assert entries["cmake"]["state"] == "ready"
+    assert entries["compiler"]["state"] == "broken"
+    assert "cl.exe 无法运行" in entries["compiler"]["detail"]
+    assert entries["cuda"]["state"] == "broken" and entries["cuda"]["installable"] is True
+    assert "nvcc 无法运行" in entries["cuda"]["detail"]
+    assert entries["vulkan"]["state"] == "broken"
+    assert "glslc 无法运行" in entries["vulkan"]["detail"]
+
+    linux_info = _linux_info(
+        gpus=[{"vendor": "amd", "name": "RX", "arch": "gfx1100"}],
+        rocm={"installed": False, "detected": True, "error": "hipcc 无法运行（退出码 1）"},
+        tools={
+            "git": _tool("/usr/bin/git", "git 2.43"),
+            "cmake": _tool("/usr/bin/cmake", "cmake version 4.5.2"),
+            "gcc": _tool("/usr/bin/gcc", "gcc 13"),
+            "g++": _tool("/usr/bin/g++", "g++ 13"),
+            "make": _tool("/usr/bin/make", "make 4.4"),
+        },
+    )
+    rocm = {entry["id"]: entry for entry in toolchain.status(linux_info)}["rocm"]
+    assert rocm["state"] == "broken" and "hipcc 无法运行" in rocm["detail"]
+
+
+def test_partial_linux_compiler_is_broken():
+    info = _linux_info(
+        tools={
+            "git": _tool("/usr/bin/git", "git 2.43"),
+            "cmake": _tool("/usr/bin/cmake", "cmake version 4.5.2"),
+            "gcc": _tool("/usr/bin/gcc", "gcc 13"),
+        }
+    )
+    compiler = {entry["id"]: entry for entry in toolchain.status(info)}["compiler"]
+    assert compiler["ok"] is False
+    assert compiler["state"] == "broken"
+    assert "缺少 C++ 编译器、make/ninja" in compiler["detail"]
+
+
+def test_cleanup_component_removes_managed_remnants_and_cache():
+    from llama_panel.platform import current as current_platform
+
+    platform = current_platform()
+    managed = platform.managed_tools_dir()
+    exe = "cmake.exe" if platform.exe_suffix() else "cmake"
+    (managed / "cmake" / "bin").mkdir(parents=True)
+    (managed / "cmake" / "bin" / exe).write_text("partial", encoding="utf-8")
+    (managed / ".cmake.extract").mkdir(parents=True)
+    downloads = platform.cache_dir() / "downloads"
+    downloads.mkdir(parents=True)
+    cache = downloads / "cmake-4.5.2-windows-x86_64.zip"
+    cache.write_text("broken", encoding="utf-8")
+    unrelated = downloads / "other.zip"
+    unrelated.write_text("keep", encoding="utf-8")
+
+    job = Job("toolchain", "test")
+    removed = toolchain.cleanup_component("cmake", job, _linux_info())
+    assert not (managed / "cmake").exists()
+    assert not (managed / ".cmake.extract").exists()
+    assert not cache.exists()
+    assert unrelated.exists()
+    assert any("cmake-4.5.2" in item for item in removed)
+    assert any("已清理" in line for line in job.log)
+
+    # Nothing panel-managed left: a second cleanup explains that the system install is untouched.
+    job2 = Job("toolchain", "test")
+    assert toolchain.cleanup_component("cmake", job2, _linux_info()) == []
+    assert any("未发现面板管理" in line for line in job2.log)
+
+
+def test_install_and_verify_cleans_broken_install_before_reinstalling(monkeypatch):
+    from llama_panel.platform import current as current_platform
+
+    managed = current_platform().managed_tools_dir() / "cmake"
+    exe = "cmake.exe" if current_platform().exe_suffix() else "cmake"
+    (managed / "bin").mkdir(parents=True)
+    (managed / "bin" / exe).write_text("bad", encoding="utf-8")
+
+    broken_info = _linux_info(
+        tools={
+            "git": _tool("/usr/bin/git", "git 2.43"),
+            "cmake": {"path": str(managed / "bin" / exe), "version": "", "ok": False, "error": "退出码 126"},
+            "gcc": _tool("/usr/bin/gcc", "gcc 13"),
+            "g++": _tool("/usr/bin/g++", "g++ 13"),
+            "make": _tool("/usr/bin/make", "make 4.4"),
+        }
+    )
+    clean_missing = _linux_info(
+        tools={
+            "git": _tool("/usr/bin/git", "git 2.43"),
+            "gcc": _tool("/usr/bin/gcc", "gcc 13"),
+            "g++": _tool("/usr/bin/g++", "g++ 13"),
+            "make": _tool("/usr/bin/make", "make 4.4"),
+        }
+    )
+    ready_info = _linux_info(
+        tools={
+            "git": _tool("/usr/bin/git", "git 2.43"),
+            "cmake": _tool("/usr/bin/cmake", "cmake version 4.5.2"),
+            "gcc": _tool("/usr/bin/gcc", "gcc 13"),
+            "g++": _tool("/usr/bin/g++", "g++ 13"),
+            "make": _tool("/usr/bin/make", "make 4.4"),
+        }
+    )
+    responses = [clean_missing, ready_info]
+    detect_calls = []
+
+    def fake_detect(force=False):
+        detect_calls.append(force)
+        return responses.pop(0) if responses else ready_info
+
+    installed_entries = []
+
+    def fake_install(job, entries, info=None):
+        installed_entries.append([(entry["id"], entry["state"]) for entry in entries])
+        job.add_line("installed cmake")
+
+    monkeypatch.setattr(toolchain, "install_components", fake_install)
+    monkeypatch.setattr(toolchain.detect, "detect", fake_detect)
+    job = Job("toolchain", "test")
+    result = toolchain.install_and_verify(job, ["cmake"], broken_info)
+    log = "\n".join(job.log)
+    assert not managed.exists()
+    assert detect_calls == [True, True]
+    assert installed_entries == [[("cmake", "missing")]]
+    assert result is ready_info
+    assert "先清理残余文件" in log
+    assert "已清理 CMake 残余文件" in log
+    assert "已就绪" in log
+
+
+def test_install_and_verify_failure_reports_structured_verify_failure(monkeypatch):
+    missing_info = _linux_info(
+        tools={
+            "git": _tool("/usr/bin/git", "git 2.43"),
+            "gcc": _tool("/usr/bin/gcc", "gcc 13"),
+            "g++": _tool("/usr/bin/g++", "g++ 13"),
+            "make": _tool("/usr/bin/make", "make 4.4"),
+        }
+    )
+    monkeypatch.setattr(toolchain, "install_components", lambda job, entries, info=None: job.add_line("done"))
+    monkeypatch.setattr(toolchain.detect, "detect", lambda force=False: missing_info)
+    job = Job("toolchain", "test")
+    with pytest.raises(toolchain.ToolchainError) as excinfo:
+        toolchain.install_and_verify(job, ["cmake"], missing_info)
+    assert "清理残余" in str(excinfo.value)
+    failed = job.result["verify_failed"]
+    assert failed == [{"id": "cmake", "label": "CMake", "detail": "未安装", "state": "missing"}]
+
+
+def test_rocm_ready_and_broken_status_states():
+    tools = {
+        "git": _tool("/usr/bin/git", "git version 2.43"),
+        "cmake": _tool("/usr/bin/cmake", "cmake version 4.5.2"),
+        "gcc": _tool("/usr/bin/gcc", "gcc 13"),
+        "g++": _tool("/usr/bin/g++", "g++ 13"),
+        "make": _tool("/usr/bin/make", "make 4.4"),
+    }
+    ready = _linux_info(
+        gpus=[{"vendor": "amd", "name": "RX 7900 XTX", "arch": "gfx1100"}],
+        rocm={
+            "installed": True,
+            "detected": True,
+            "path": "/opt/rocm-5.7.0",
+            "version": "5.7.0",
+            "hipcc": "/opt/rocm-5.7.0/bin/hipcc",
+            "clang": "/opt/rocm-5.7.0/llvm/bin/clang++",
+            "error": "",
+        },
+        tools=tools,
+    )
+    entry = {e["id"]: e for e in toolchain.status(ready)}["rocm"]
+    assert entry["ok"] is True and entry["state"] == "ready"
+    assert entry["detail"] == "/opt/rocm-5.7.0 · ROCm 5.7.0"
+    assert "可用性检测通过" in entry["check"]
+
+    broken = dict(ready)
+    broken["rocm"] = {
+        "installed": False,
+        "detected": True,
+        "path": "/opt/rocm-5.7.0",
+        "version": "",
+        "hipcc": "/opt/rocm-5.7.0/bin/hipcc",
+        "clang": "",
+        "error": "未找到 ROCm clang++ 编译器（HIP SDK 不完整）",
+    }
+    entry = {e["id"]: e for e in toolchain.status(broken)}["rocm"]
+    assert entry["ok"] is False and entry["state"] == "broken"
+    assert "clang++" in entry["detail"]
+    assert entry["check"] == "可用性检测未通过"
+    assert entry["missing_detail"] == "未找到 ROCm clang++ 编译器（HIP SDK 不完整）"

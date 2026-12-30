@@ -39,7 +39,7 @@ class EnvironmentPage(QWidget):
         self.body_layout.addWidget(
             widgets.page_header(
                 "环境检查",
-                "检测编译 llama.cpp 所需的工具链；缺失项可以一键自动下载安装",
+                "检测并验证编译 llama.cpp 所需的工具链：未安装可一键安装，不完整或不可用可清理后完整重装",
                 [widgets.button("重新检测", on_click=self._redetect)],
             )
         )
@@ -82,35 +82,56 @@ class EnvironmentPage(QWidget):
         self.body_layout.addWidget(gpu_card)
 
         note = widgets.card(spacing=6)
-        note.layout().addWidget(widgets.heading("安装说明"))
+        note.layout().addWidget(widgets.heading("安装与验证说明"))
         note.layout().addWidget(
             widgets.dim(
-                "• 自动安装需要联网，下载大小因工具而异（例如 CMake 约 60 MB，MSVC Build Tools 约 4–8 GB，CUDA 约 3–4 GB）。\n"
-                "• Windows 安装 MSVC / CUDA / Vulkan SDK 时会弹出管理员权限确认（UAC），Linux 会弹出管理员授权窗口。\n"
-                "• 工具会安装到系统标准位置或面板自己的数据目录；安装完成后会自动重新检测，无需重启面板。\n"
-                "• 如果系统已通过 winget / 包管理器安装工具但面板没识别到，点「重新检测」即可。",
+                "• 面板会实际运行每个工具（如 cmake --version、nvcc --version、cl.exe）并检查关键文件，"
+                "确认环境「已安装且可用」；目录存在但无法运行或文件不完整的安装会标记为「不完整」。\n"
+                "• 未安装：点「一键安装 / 安装」自动下载配置；不完整或不可用：点「清理并重装」，面板会先清理残余文件与缓存，再完整重装并重新验证。\n"
+                "• 面板自己安装的 CMake / MinGit 可点「删除」移除，删除后该环境回到「未安装」，可重新一键安装；"
+                "系统级安装（如 MSVC、CUDA、系统 Git）请用系统卸载工具卸载后点「重新检测」，或直接「清理并重装」覆盖修复。\n"
+                "• 自动安装需要联网，下载大小因工具而异（CMake 约 55–90 MB，MSVC Build Tools 约 4–8 GB，CUDA 约 3–4 GB）；"
+                "Windows 安装 MSVC / CUDA / Vulkan SDK 时会弹出管理员权限确认（UAC）。\n"
+                "• 工具安装完成后会自动重新检测并验证可用性；如果通过 winget / 包管理器安装后没识别到，点「重新检测」即可。",
                 wrap=True,
             )
         )
         self.body_layout.addWidget(note)
 
     def _missing_card(self, missing_base: list[dict]) -> QWidget:
+        broken = [entry for entry in missing_base if entry.get("state") == toolchain.STATE_BROKEN]
+        missing = [entry for entry in missing_base if entry.get("state") != toolchain.STATE_BROKEN]
         card = widgets.card(spacing=8)
         card.layout().addWidget(widgets.card_title("编译环境不完整"))
-        names = "、".join(entry["label"] for entry in missing_base)
-        card.layout().addWidget(
-            widgets.label(
-                f"缺少：{names}。安装后即可在「仓库」页编译 llama.cpp。",
-                "warnText",
-                wrap=True,
+        lines: list[str] = []
+        if missing:
+            lines.append("缺少（未安装）：" + "、".join(entry["label"] for entry in missing) + "。")
+        for entry in broken:
+            reason = (
+                entry.get("missing_detail") or "；".join(entry.get("problems") or []) or "可用性检测未通过"
             )
-        )
-        if all(entry["installable"] for entry in missing_base):
+            lines.append(f"{entry['label']}：检测到不完整或不可用的安装（{reason}）。")
+        if broken:
+            lines.append("建议点击「清理残余并完整重装」，面板会先清理残余文件再重新安装并验证可用性。")
+        else:
+            lines.append("安装后即可在「仓库」页编译 llama.cpp。")
+        card.layout().addWidget(widgets.label("\n".join(lines), "warnText", wrap=True))
+        if missing and all(entry["installable"] for entry in missing):
             card.layout().addWidget(
                 widgets.button(
                     "一键安装缺失的基础工具",
                     "primary",
-                    lambda: self._install_many(missing_base),
+                    lambda: self._install_many(missing),
+                ),
+                0,
+                Qt.AlignmentFlag.AlignLeft,
+            )
+        if broken and all(entry["installable"] for entry in broken):
+            card.layout().addWidget(
+                widgets.button(
+                    "清理残余并完整重装",
+                    "primary" if not missing else None,
+                    lambda: self._reinstall_many(broken),
                 ),
                 0,
                 Qt.AlignmentFlag.AlignLeft,
@@ -131,18 +152,64 @@ class EnvironmentPage(QWidget):
         detail = widgets.dim(entry["detail"], wrap=True, selectable=True)
         detail.setMinimumWidth(360)
         left.addWidget(detail)
+        check = entry.get("check") or ""
+        if check:
+            check_label = widgets.dim(check, wrap=True)
+            check_label.setMinimumWidth(360)
+            left.addWidget(check_label)
+        recommendation = entry.get("recommendation") or ""
+        if recommendation:
+            rec_label = widgets.dim(f"适配建议：{recommendation}", wrap=True)
+            rec_label.setMinimumWidth(360)
+            left.addWidget(rec_label)
         layout.addLayout(left, 1)
 
-        if entry["ok"]:
+        state = entry.get("state") or ("ready" if entry["ok"] else "missing")
+        if state == toolchain.STATE_READY:
             layout.addWidget(widgets.pill("已就绪", "ok"), 0, Qt.AlignmentFlag.AlignVCenter)
-        elif not entry["applicable"]:
+            if entry.get("removable"):
+                layout.addWidget(
+                    widgets.button(
+                        "删除",
+                        tooltip="删除面板管理的安装文件，删除后回到「未安装」，可重新一键安装",
+                        on_click=lambda: self._remove(entry),
+                    ),
+                    0,
+                    Qt.AlignmentFlag.AlignVCenter,
+                )
+        elif state == toolchain.STATE_UNAVAILABLE:
             layout.addWidget(widgets.pill("不适用", "neutral"), 0, Qt.AlignmentFlag.AlignVCenter)
-        else:
+        elif state == toolchain.STATE_BROKEN:
             kind = "err" if entry["required"] else "warn"
-            layout.addWidget(widgets.pill("缺失", kind), 0, Qt.AlignmentFlag.AlignVCenter)
+            layout.addWidget(widgets.pill("不完整", kind), 0, Qt.AlignmentFlag.AlignVCenter)
             if entry["installable"]:
                 layout.addWidget(
-                    widgets.button("安装", "primary", lambda: self._install(entry)),
+                    widgets.button("清理并重装", "primary", lambda: self._reinstall(entry)),
+                    0,
+                    Qt.AlignmentFlag.AlignVCenter,
+                )
+            elif entry.get("install_hint"):
+                layout.addWidget(
+                    widgets.button("如何安装", on_click=lambda: self._show_hint(entry)),
+                    0,
+                    Qt.AlignmentFlag.AlignVCenter,
+                )
+            if entry.get("removable"):
+                layout.addWidget(
+                    widgets.button(
+                        "删除",
+                        tooltip="删除面板管理的残余文件，删除后回到「未安装」",
+                        on_click=lambda: self._remove(entry),
+                    ),
+                    0,
+                    Qt.AlignmentFlag.AlignVCenter,
+                )
+        else:
+            kind = "err" if entry["required"] else "warn"
+            layout.addWidget(widgets.pill("未安装", kind), 0, Qt.AlignmentFlag.AlignVCenter)
+            if entry["installable"]:
+                layout.addWidget(
+                    widgets.button("一键安装", "primary", lambda: self._install(entry)),
                     0,
                     Qt.AlignmentFlag.AlignVCenter,
                 )
@@ -181,6 +248,62 @@ class EnvironmentPage(QWidget):
         ):
             return
         self.win.install_tools([entry["id"] for entry in entries])
+
+    def _reinstall(self, entry: dict) -> None:
+        reason = entry.get("missing_detail") or "；".join(entry.get("problems") or []) or "可用性检测未通过"
+        body = (
+            f"{entry['label']} 当前不完整或不可用：{reason}\n\n"
+            "将先清理面板管理的残余文件与下载缓存，然后完整重新安装"
+            + ("（需要管理员权限）" if entry["admin"] else "（无需管理员权限）")
+            + f"，预计大小 {entry['size']}。\n\n安装完成后会自动重新检测并验证环境是否可用。"
+        )
+        if not dialogs.confirm(
+            self.win,
+            f"清理并重装 {entry['label']}",
+            body,
+            accept_label="清理并重装",
+            destructive=True,
+        ):
+            return
+        self.win.reinstall_tools([entry["id"]])
+
+    def _reinstall_many(self, entries: list[dict]) -> None:
+        lines = [
+            f"• {entry['label']}：{entry.get('missing_detail') or '可用性检测未通过'}（{entry['size']}"
+            + ("，需要管理员权限）" if entry["admin"] else "，无需管理员权限）")
+            for entry in entries
+        ]
+        body = (
+            "以下环境不完整或不可用：\n\n"
+            + "\n".join(lines)
+            + "\n\n将先清理面板管理的残余文件与下载缓存，再完整重装并自动重新检测验证可用性。"
+        )
+        if not dialogs.confirm(
+            self.win,
+            "清理残余并完整重装",
+            body,
+            accept_label="清理并重装",
+            destructive=True,
+        ):
+            return
+        self.win.reinstall_tools([entry["id"] for entry in entries])
+
+    def _remove(self, entry: dict) -> None:
+        existing = [path for path in toolchain.managed_component_paths(entry["id"]) if path.exists()]
+        listing = "\n".join(f"• {path}" for path in existing) or "• 面板管理的安装文件"
+        body = (
+            f"将从面板数据目录删除 {entry['label']} 的安装文件：\n{listing}\n\n"
+            "删除后该环境会回到「未安装」状态，可随时重新一键安装。"
+        )
+        if not dialogs.confirm(
+            self.win,
+            f"删除 {entry['label']}",
+            body,
+            accept_label="删除",
+            destructive=True,
+        ):
+            return
+        self.win.remove_tools([entry["id"]])
 
     def _show_hint(self, entry: dict) -> None:
         dialogs.alert(self.win, f"安装 {entry['label']}", entry.get("install_hint", ""), "info")

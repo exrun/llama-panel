@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from ..platform import current as current_platform
-from . import config, detect, gitrepo, installs, toolchain
+from . import compat, config, detect, gitrepo, installs, rocm_support, toolchain
 from .tasks import Job, run_command
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -73,7 +73,13 @@ def is_multi_config(generator: str) -> bool:
 
 
 def _effective_generator(profile: dict, info: dict) -> str:
-    """Return the profile's generator, or an installed Visual Studio generator if it is unusable."""
+    """Return the profile's generator, or an installed Visual Studio generator if it is unusable.
+
+    CUDA on Windows adds another constraint: nvcc only supports a subset of MSVC versions
+    (Visual Studio 2026 / 18.x needs CUDA >= 13.2). If both VS 2026 and VS 2022 are installed
+    and the detected CUDA is older, CUDA profiles switch to the VS 2022 generator instead of
+    failing with "No CUDA toolset found".
+    """
     generator = str(profile.get("generator") or "")
     if platform_key(info) != "windows" or not generator.startswith("Visual Studio"):
         return generator
@@ -82,7 +88,9 @@ def _effective_generator(profile: dict, info: dict) -> str:
     if not available and msvc.get("generator"):
         available = [str(msvc["generator"])]
     if available and generator not in available:
-        return available[0]
+        generator = available[0]
+    if profile.get("backend") == "cuda" and (info.get("cuda") or {}).get("installed"):
+        generator = compat.pick_generator_for_cuda(generator, info)
     return generator
 
 
@@ -129,6 +137,10 @@ def _clear_generator_cache(build_dir: Path) -> bool:
 
 def make_profile(repo: dict, backend: str, arch: str, info: dict) -> dict:
     suffix = f"{backend}-{arch}" if arch else backend
+    generator = _default_generator(info)
+    if backend == "cuda":
+        # CUDA 13.1 (and older) cannot use VS 2026 (18.x); pick VS 2022 when both are present.
+        generator = compat.pick_generator_for_cuda(generator, info)
     return {
         "id": config.new_id("pf"),
         "name": f"{backend_label(backend)} {arch}".strip(),
@@ -136,7 +148,7 @@ def make_profile(repo: dict, backend: str, arch: str, info: dict) -> dict:
         "backend": backend,
         "arch": arch,
         "build_dir": str(Path(repo["path"]) / f"build-panel-{suffix}"),
-        "generator": _default_generator(info),
+        "generator": generator,
         "jobs": min(info["cpu"]["threads"], 16),
         "native": True,
         "cmake_vars": {},
@@ -184,6 +196,23 @@ def default_profiles(repo: dict, info: dict) -> list[dict]:
     return profiles
 
 
+def hip_plan(profile: dict, info: dict) -> dict:
+    """Resolve the ROCm build target for a HIP profile (known arch, fallback or blocked)."""
+    rocm = info.get("rocm") or {}
+    return rocm_support.build_target(
+        str(profile.get("arch") or ""),
+        str(rocm.get("version") or ""),
+        platform_key(info),
+    )
+
+
+def runtime_env(profile: dict, info: dict) -> dict:
+    """Environment variables a built install needs at runtime (e.g. HSA override for gfx806)."""
+    if profile.get("backend") != "hip":
+        return {}
+    return dict(hip_plan(profile, info).get("runtime_env") or {})
+
+
 def resolve_vars(profile: dict, info: dict) -> dict:
     variables = {
         "CMAKE_BUILD_TYPE": "Release",
@@ -196,10 +225,14 @@ def resolve_vars(profile: dict, info: dict) -> dict:
     backend = profile.get("backend", "cpu")
     arch = profile.get("arch", "")
     template = load_backends().get(backend, {}).get("cmake", {})
+    # For HIP, unknown gfx targets (e.g. gfx806) are compiled as the closest supported member
+    # of the same family; known targets resolve to themselves.
+    plan = hip_plan(profile, info) if backend == "hip" else {}
+    target_arch = str(plan.get("target") or arch) if backend == "hip" else arch
     context = {
-        "arch": arch,
-        "rocm": info["rocm"]["path"],
-        "hip_clang": info["rocm"]["clang"],
+        "arch": target_arch,
+        "rocm": (info.get("rocm") or {}).get("path", ""),
+        "hip_clang": (info.get("rocm") or {}).get("clang", ""),
         "cuda_arch": str((info.get("cuda") or {}).get("arch") or ""),
     }
     for key, value in template.items():
@@ -210,7 +243,15 @@ def resolve_vars(profile: dict, info: dict) -> dict:
             continue
         variables[key] = rendered
     if backend == "hip":
-        variables["GGML_HIP_MMQ_MFMA"] = "ON" if arch in MFMA_ARCHS else "OFF"
+        variables["GGML_HIP_MMQ_MFMA"] = "ON" if target_arch in MFMA_ARCHS else "OFF"
+    elif backend == "cuda":
+        # Pin CMake to the CUDA Toolkit detected by the panel: a GUI process may have a stale
+        # CUDA_PATH and multi-CUDA machines often have several toolkits installed.
+        cuda_path = str((info.get("cuda") or {}).get("path") or "")
+        if cuda_path:
+            variables.setdefault("CUDAToolkit_ROOT", cuda_path)
+        if str(profile.get("arch") or "").strip():
+            variables["CMAKE_CUDA_ARCHITECTURES"] = str(profile.get("arch")).strip()
     for key, value in (profile.get("cmake_vars") or {}).items():
         if value in (None, ""):
             continue
@@ -227,11 +268,17 @@ def preflight(profile: dict, repo: dict, info: dict) -> list[dict]:
     )
 
     for entry in toolchain.missing_for_profile(profile, info):
-        if entry["installable"]:
-            hint = "点击「编译并安装」时会提示自动安装，也可以在「环境」页安装"
+        if entry.get("state") == toolchain.STATE_BROKEN:
+            text = f"{entry['label']} 不完整或不可用（{entry.get('missing_detail') or '可用性检测未通过'}）"
+            hint = "点击「编译并安装」时会先清理残余文件并完整重装，也可以在「环境」页清理重装"
         else:
+            text = f"缺少 {entry['label']}"
+            hint = "点击「编译并安装」时会提示自动安装，也可以在「环境」页安装"
+        if not entry["installable"]:
             hint = entry["install_hint"] or entry["detail"]
-        add("error", f"缺少 {entry['label']}", hint)
+            if entry.get("recommendation"):
+                hint = f"{hint}\n显卡适配：{entry['recommendation']}"
+        add("error", text, hint)
 
     if not Path(repo["path"]).is_dir():
         add("error", f"仓库目录不存在：{repo['path']}")
@@ -239,11 +286,21 @@ def preflight(profile: dict, repo: dict, info: dict) -> list[dict]:
         generator = str(profile.get("generator") or "")
         effective = _effective_generator(profile, info)
         if generator and effective != generator:
-            add(
-                "warn",
-                f"生成器 {generator} 在本机不可用，将改用 {effective}",
-                "编译时会自动切换并清理旧的 CMake 缓存",
-            )
+            msvc = tools.get("msvc") or {}
+            available = [str(item) for item in (msvc.get("generators") or []) if item]
+            cuda_version = str((info.get("cuda") or {}).get("version") or "")
+            if generator in available and cuda_version and profile.get("backend") == "cuda":
+                add(
+                    "warn",
+                    f"{generator} 与 CUDA {cuda_version} 不兼容，将改用 {effective}",
+                    "CUDA 13.2 起才支持 Visual Studio 2026（18.x）；编译时会自动切换并清理旧的 CMake 缓存",
+                )
+            else:
+                add(
+                    "warn",
+                    f"生成器 {generator} 在本机不可用，将改用 {effective}",
+                    "编译时会自动切换并清理旧的 CMake 缓存",
+                )
         if generator == "Ninja" and not (tools.get("cl") or {}).get("path"):
             add(
                 "warn",
@@ -263,8 +320,49 @@ def preflight(profile: dict, repo: dict, info: dict) -> list[dict]:
             add("error", "HIP 构建需要指定 gfx 架构", "例如 gfx1030 / gfx1100")
         if rocm.get("installed") and not rocm.get("clang"):
             add("warn", "找不到 ROCm 的 clang++", "将依赖 CMake 自行探测 HIP 编译器")
-        if key == "linux" and rocm.get("installed") and not rocm.get("kfd"):
-            add("warn", "/dev/kfd 不存在，运行期可能无法使用 GPU", "确认 amdgpu 内核驱动已加载")
+        if rocm.get("installed"):
+            # 1) llama.cpp's ggml-hip CMakeLists.txt hard-fails when the installed HIP is older
+            # than its minimum (currently 6.3; 5.5 before 2025-08). Advise a concrete way out
+            # instead of letting CMake fail with a cryptic FATAL_ERROR.
+            hip = compat.hip_compat(info, repo.get("path", ""))
+            if hip.get("ok") is False:
+                add("error", hip["reason"], hip["advice"])
+            # 2) Unknown gfx targets (e.g. gfx806) are built for the closest supported target of
+            # the same family instead of passing an invalid GPU_TARGETS to clang.
+            plan = hip_plan(profile, info)
+            if plan.get("level") == "fallback":
+                add(
+                    "warn",
+                    f"{plan['arch']} 不在 ROCm 支持列表，将按兼容目标 {plan['target']} 编译（实验性）",
+                    plan["note"],
+                )
+    elif backend == "cuda":
+        cuda = info.get("cuda") or {}
+        arch = str(profile.get("arch") or cuda.get("arch") or "")
+        if not arch:
+            add(
+                "warn",
+                "未能识别 NVIDIA 显卡的计算能力",
+                "将使用 CMake 的 native 检测；若配置时报找不到 GPU，请在配置里填写 "
+                "CMAKE_CUDA_ARCHITECTURES（RTX 3060 为 86）",
+            )
+        problem = compat.cuda_arch_problem(arch, str(cuda.get("version") or ""))
+        if problem:
+            add("error", problem, "在构建配置里改正 CMAKE_CUDA_ARCHITECTURES 后重试")
+        if key == "windows" and cuda.get("installed"):
+            cuda_version = str(cuda.get("version") or "")
+            effective = _effective_generator(profile, info)
+            check = compat.cuda_msvc_compat(cuda_version, compat.visual_studio_major(effective))
+            if check.get("ok") is False:
+                add("error", check["reason"], check["advice"])
+            elif effective.startswith("Visual Studio"):
+                integration = compat.cuda_vs_integration(info, effective, cuda_version)
+                if integration.get("ok") is False:
+                    add(
+                        "error",
+                        f"CUDA {cuda_version} 未安装 {effective} 的 Visual Studio 集成",
+                        integration["advice"],
+                    )
     elif backend == "metal":
         if key != "darwin":
             add("error", "Metal 后端只支持 macOS", "请改用当前系统对应的后端")
@@ -373,6 +471,12 @@ def build(
     _add_msvc_utf8_option(env, info)
     if profile.get("backend") == "hip" and info["rocm"]["path"]:
         env.setdefault("HIP_PATH", info["rocm"]["path"])
+        env.setdefault("ROCM_PATH", info["rocm"]["path"])
+    # e.g. HSA_OVERRIDE_GFX_VERSION for gfx806 built as gfx803 on Linux; also needed by the
+    # smoke test that runs the freshly built binary.
+    plan_env = runtime_env(profile, info)
+    for name, value in plan_env.items():
+        env.setdefault(name, value)
 
     configure = [cmake, "-S", repo["path"], "-B", str(build_dir)]
     if generator:
@@ -440,10 +544,11 @@ def build(
             "cuda": info["cuda"]["version"],
         },
         "cmake_vars": variables,
+        "runtime_env": plan_env,
     }
     installs.write_manifest(dest, meta)
 
-    probed = installs.probe(dest)
+    probed = installs.probe(dest, runtime_env=plan_env)
     if probed.get("error"):
         job.add_line(f"警告：冒烟测试失败：{probed['error']}")
         meta["probe_error"] = probed["error"]
@@ -478,6 +583,7 @@ def build(
         "devices": meta.get("devices", []),
         "version_line": meta.get("version_line", ""),
         "toolchain": meta["tools"],
+        "runtime_env": plan_env,
     }
     install = installs.upsert(cfg, install)
     profile["last_build"] = {

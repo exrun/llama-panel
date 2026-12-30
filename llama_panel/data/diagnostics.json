@@ -18,7 +18,39 @@
     },
     {
       "pattern": "invalid target ID|unsupported target|unknown target",
-      "hint": "当前 ROCm 不支持这个 gfx 架构。换一个 GPU_TARGETS，或升级 ROCm。"
+      "hint": "当前 ROCm 不支持这个 gfx 架构。改用在 ROCm 支持列表里的同家族目标（例如 gfx8xx→gfx803、gfx10xx→gfx1030、gfx11xx→gfx1100），或升级 ROCm / 改用 Vulkan。"
+    },
+    {
+      "pattern": "At least ROCM/HIP V[0-9.]+ is required",
+      "hint": "当前 llama.cpp 要求的 ROCm 版本高于本机安装版本。升级 ROCm；或把 llama.cpp 切换到与本机 ROCm 匹配的旧版本（ROCm 5.7 用 b6150 或更早，ROCm 6.1/6.2 用 b12413 或更早）；或改用 Vulkan / CPU 后端。"
+    },
+    {
+      "pattern": "No CUDA toolset found",
+      "hint": "CUDA 与 Visual Studio 版本不匹配：CUDA 13.2 起才支持 VS 2026（18.x），CUDA 13.1 最高支持 VS 2022（17.x）。升级 CUDA 到 13.2+，或安装 VS 2022 Build Tools 并改用 “Visual Studio 17 2022” 生成器；也可改用 Ninja 生成器。"
+    },
+    {
+      "pattern": "unsupported Microsoft Visual Studio version",
+      "hint": "nvcc 不支持当前 MSVC 编译器版本（例如 CUDA 13.1 不支持 VS 2026 的 MSVC 19.5x）。升级 CUDA 到 13.2+，或安装 VS 2022 Build Tools；不推荐用 -allow-unsupported-compiler 硬绕过。"
+    },
+    {
+      "pattern": "CUDA_ARCHITECTURES is set to \"native\", but no NVIDIA GPU was detected",
+      "hint": "CMake 配置时没检测到 NVIDIA 显卡。确认 nvidia-smi 可用，或在构建配置里手动填写 CMAKE_CUDA_ARCHITECTURES（RTX 3060 为 86）。"
+    },
+    {
+      "pattern": "Invalid CUDA architecture|Unsupported gpu architecture|unsupported gpu architecture|nvcc fatal.*architecture",
+      "hint": "CMAKE_CUDA_ARCHITECTURES 要填纯数字计算能力（RTX 3060 为 86，不要写 sm_86）；CUDA 13 已移除 Maxwell / Pascal / Volta，旧显卡请改用 CUDA 12.x 或 Vulkan / CPU。"
+    },
+    {
+      "pattern": "CUDA Toolkit directory '' does not exist|CudaToolkitDir",
+      "hint": "CMake 没找到 CUDA 的安装路径。确认 CUDA_PATH / CUDA_PATH_VX_Y 指向已安装的 Toolkit，或在配置里填写 CUDAToolkit_ROOT。"
+    },
+    {
+      "pattern": "__hip_fp8_e4m3|__hip_fp8_e4m3_fnuz",
+      "hint": "ROCm 6.2 与当前 llama.cpp 不兼容（__hip_fp8_e4m3 从 ROCm 6.3 才提供）。升级 ROCm 到 6.3+，或把 llama.cpp 切换到 b12413 或更早版本。"
+    },
+    {
+      "pattern": "CUDA::cuda_driver|CUDA_cuda_driver|target.*cuda_driver.*not found",
+      "hint": "CUDA 驱动库（cuda.lib）未找到或版本过旧。安装/修复 CUDA Toolkit 的驱动组件，或在构建配置里加上 GGML_CUDA_NO_VMM=ON。"
     },
     {
       "pattern": "No space left on device",

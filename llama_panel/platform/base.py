@@ -5,6 +5,7 @@ from __future__ import annotations
 import glob
 import os
 import platform as _pyplatform
+import re
 import shutil
 import signal
 import subprocess
@@ -78,13 +79,56 @@ def tool_version(path: str, args: list[str]) -> str:
     return first_line(out)
 
 
+def probe_tool(path: str, args: list[str], timeout: float = 8) -> dict:
+    """Run a tool to verify it is actually usable (not just present on disk).
+
+    Returns ``{"ok", "version", "error"}``: ``ok`` is True only when the command exits with
+    code 0 and prints something (used as the version line).
+    """
+    rc, out = run([path, *args], timeout)
+    line = first_line(out)
+    if rc == 0 and line:
+        return {"ok": True, "version": line, "error": ""}
+    if rc == 0:
+        return {"ok": False, "version": "", "error": "没有任何输出"}
+    detail = line or f"退出码 {rc}"
+    return {"ok": False, "version": "", "error": detail}
+
+
+def version_numbers(text: str) -> list[int]:
+    """Numeric components of a version-like name (e.g. '5.7', 'rocm-5.7.0' -> [5, 7, 0])."""
+    return [int(part) for part in re.findall(r"\d+", str(text or ""))]
+
+
+def run_tool_path(path: str, args: list[str], timeout: float = 12) -> tuple[int, str]:
+    """Run a tool by full path; batch wrappers on Windows (.bat/.cmd) go through cmd.exe."""
+    if os.name == "nt" and Path(path).suffix.lower() in (".bat", ".cmd"):
+        return run([os.environ.get("COMSPEC", "cmd.exe"), "/c", path, *args], timeout)
+    return run([path, *args], timeout)
+
+
+def cmake_resources_present(path: str) -> bool:
+    """Check that CMake's Modules directory exists next to the executable (detect partial extracts)."""
+    exe = Path(path)
+    roots = []
+    for parent in (exe.parent.parent, exe.parent, exe.parent.parent.parent):
+        try:
+            roots.extend((parent / "share").glob("cmake*/Modules"))
+        except OSError:
+            continue
+    return any(is_file_safe(modules / "CMakeDetermineSystem.cmake") for modules in roots)
+
+
 def empty_rocm() -> dict:
     return {
         "installed": False,
+        "detected": False,
+        "error": "",
         "version": "",
         "hip_version": "",
         "path": "",
         "hipcc": "",
+        "hipconfig": "",
         "clang": "",
         "kfd": False,
     }
@@ -255,55 +299,232 @@ class Platform:
     def gpus(self) -> list[dict]:
         return self.nvidia_gpus()
 
+    def _rocm_roots(self) -> list[Path]:
+        """Candidate ROCm install roots, most preferred first (POSIX defaults)."""
+        roots: list[Path] = []
+        for env_name in ("ROCM_PATH", "HIP_PATH", "HIP_DIR"):
+            value = os.environ.get(env_name)
+            if value:
+                roots.append(Path(os.path.expandvars(value)))
+        roots.append(Path("/opt/rocm"))
+        versioned = [Path(path) for path in glob.glob("/opt/rocm-*")]
+        versioned.sort(key=lambda path: version_numbers(path.name), reverse=True)
+        roots.extend(versioned)
+        return roots
+
+    def _rocm_tool(self, root: Path, name: str) -> str:
+        """Locate a ROCm tool under <root>/bin (or legacy <root>/hip/bin)."""
+        suffix = self.exe_suffix()
+        names = [f"{name}{suffix}"] if suffix else [name]
+        if suffix:
+            names.extend([f"{name}.bat", f"{name}.cmd", name])
+        for sub in ("bin", "hip/bin"):
+            for filename in names:
+                candidate = root / sub / filename
+                if is_file_safe(candidate):
+                    return str(candidate)
+        return ""
+
+    def _rocm_bin_tool(self, name: str) -> str:
+        """Locate a ROCm tool from PATH or the standard ROCm roots (GUI PATH often lacks them)."""
+        found = shutil.which(name) or ""
+        if found:
+            return found
+        for root in self._rocm_roots():
+            tool = self._rocm_tool(root, name)
+            if tool:
+                return tool
+        return ""
+
+    def _rocm_clang(self, root: Path | None, libdir: str) -> str:
+        suffix = self.exe_suffix()
+        names = [f"amdclang++{suffix}", f"clang++{suffix}"]
+        directories: list[Path] = []
+        if libdir:
+            directories.extend([Path(libdir) / "llvm" / "bin", Path(libdir) / "bin", Path(libdir)])
+        if root is not None:
+            directories.extend(
+                [
+                    root / "bin",
+                    root / "llvm" / "bin",
+                    root / "lib" / "llvm" / "bin",
+                    root / "compiler" / "bin",
+                    root / "hip" / "bin",
+                ]
+            )
+        hip_clang_path = os.environ.get("HIP_CLANG_PATH")
+        if hip_clang_path:
+            directories.extend([Path(hip_clang_path), Path(hip_clang_path) / "bin"])
+        for directory in directories:
+            for name in names:
+                candidate = directory / name
+                if is_file_safe(candidate):
+                    return str(candidate)
+        return ""
+
+    def _hipconfig_path_ok(self, value: str) -> bool:
+        """Whether a path printed by hipconfig is usable on this platform.
+
+        Windows HIP SDK 5.7 ships ``hipconfig.bat``; when ``ROCM_PATH`` is unset and
+        ``rocm_agent_enumerator`` is missing its ``hipvars.pm`` falls back to the POSIX default
+        ``/opt/rocm``. Such a POSIX-looking value must be ignored on Windows.
+        """
+        if not value or not is_dir_safe(value):
+            return False
+        normalized = value.replace("\\", "/")
+        if self.exe_suffix() and normalized.startswith("/") and not normalized.startswith("//"):
+            return False
+        return True
+
     def rocm(self) -> dict:
         info = empty_rocm()
-        hipcc = shutil.which("hipcc") or ""
-        hip_version = ""
-        if hipcc:
-            _rc, out = run([hipcc, "--version"], 12)
-            import re
+        which_hipcc = shutil.which("hipcc") or ""
+        candidates: list[Path] = []
+        seen: set[str] = set()
 
+        def add(path: Path | None) -> None:
+            if path is None:
+                return
+            key = os.path.normcase(str(path))
+            if key not in seen:
+                seen.add(key)
+                candidates.append(Path(path))
+
+        if which_hipcc:
+            exe = Path(which_hipcc)
+            add(exe.parent.parent)
+            if exe.parent.name.lower() == "bin":
+                add(exe.parent.parent / "hip")
+        for root in self._rocm_roots():
+            add(root)
+            add(root / "hip")
+
+        root: Path | None = None
+        hipcc = ""
+        hipconfig = ""
+        for candidate in candidates:
+            if not is_dir_safe(candidate):
+                continue
+            tool = self._rocm_tool(candidate, "hipcc")
+            cfg = self._rocm_tool(candidate, "hipconfig")
+            if tool or cfg:
+                root = candidate
+                hipcc = tool
+                hipconfig = cfg
+                break
+        if root is None:
+            # A leftover install directory is still "detected" so it is reported as incomplete
+            # rather than missing; unrelated existing directories (e.g. a parent of a PATH shim)
+            # are ignored.
+            for candidate in candidates:
+                if not is_dir_safe(candidate):
+                    continue
+                has_bin = is_dir_safe(candidate / "bin") or is_dir_safe(candidate / "hip" / "bin")
+                looks_like = "rocm" in candidate.name.lower() or bool(
+                    re.match(r"^\d+(\.\d+)+$", candidate.name)
+                )
+                if has_bin or looks_like:
+                    root = candidate
+                    break
+        if not hipcc and which_hipcc:
+            hipcc = which_hipcc
+        if root is not None:
+            if not hipcc:
+                hipcc = self._rocm_tool(root, "hipcc")
+            if not hipconfig:
+                hipconfig = self._rocm_tool(root, "hipconfig")
+        if not hipconfig:
+            hipconfig = shutil.which("hipconfig") or ""
+
+        root_exists = bool(root is not None and is_dir_safe(root))
+        if root_exists and root is not None:
+            self._prepend_env_path([root / "bin", root / "hip" / "bin"])
+
+        hip_version = ""
+        hip_error = ""
+        hip_ok = False
+        if hipcc:
+            rc_hip, out = run_tool_path(hipcc, ["--version"], 12)
             match = re.search(r"HIP version:\s*(\S+)", out)
-            if match:
-                hip_version = match.group(1)
-        root = ""
-        rc, out = run(["hipconfig", "-R"], 8)
-        if rc == 0 and out.strip():
-            root = out.strip().splitlines()[0].strip()
-        clang = ""
-        rc, out = run(["hipconfig", "-l"], 8)
-        suffix = self.exe_suffix()
-        if rc == 0 and out.strip():
-            libdir = out.strip().splitlines()[0].strip()
-            for name in (f"clang++{suffix}", f"clang{suffix}"):
-                candidate = Path(libdir) / "llvm" / "bin" / name
-                if is_file_safe(candidate):
-                    clang = str(candidate)
-                    break
-        if not clang and root:
-            for pattern in ("lib/llvm/bin", "llvm/bin", "bin"):
-                for name in (f"clang++{suffix}", f"clang{suffix}"):
-                    candidate = Path(root) / pattern / name
-                    if is_file_safe(candidate):
-                        clang = str(candidate)
-                        break
-                if clang:
-                    break
+            if rc_hip == 0 and out.strip():
+                hip_ok = True
+                if match:
+                    hip_version = match.group(1)
+            else:
+                hip_error = first_line(out) or f"hipcc 无法运行（退出码 {rc_hip}）"
+
+        root_from_config = ""
+        libdir = ""
+        if hipconfig:
+            rc_cfg, out_cfg = run_tool_path(hipconfig, ["-R"], 8)
+            if rc_cfg == 0 and out_cfg.strip():
+                value = first_line(out_cfg).strip()
+                if self._hipconfig_path_ok(value):
+                    root_from_config = value
+            rc_lib, out_lib = run_tool_path(hipconfig, ["-l"], 8)
+            if rc_lib == 0 and out_lib.strip():
+                value = first_line(out_lib).strip()
+                if self._hipconfig_path_ok(value):
+                    libdir = value
+        if root_from_config and (root is None or not root_exists):
+            root = Path(root_from_config)
+            root_exists = True
+            if not hipcc:
+                hipcc = self._rocm_tool(root, "hipcc")
+            if not hipconfig:
+                hipconfig = self._rocm_tool(root, "hipconfig")
+
+        clang = self._rocm_clang(root, libdir)
+
         version = ""
-        if root:
-            try:
-                version = Path(root, ".info", "version").read_text().strip().split("-")[0]
-            except OSError:
-                version = ""
+        if root is not None:
+            for base_dir in (root, root.parent):
+                try:
+                    version = (base_dir / ".info" / "version").read_text().strip().split("-")[0]
+                except OSError:
+                    version = ""
+                if version:
+                    break
         if not version:
             version = hip_version
+        if not version and root is not None:
+            name = root.name
+            if name.lower().startswith("rocm-"):
+                name = name[5:]
+            if re.match(r"^\d+(\.\d+)+$", name):
+                version = name
+
+        installed = bool(hip_ok and root is not None and root_exists and clang)
+        detected = bool(root_exists or hipcc or clang)
+        error = ""
+        if not installed:
+            if not hipcc and not detected:
+                error = ""
+            elif not hipcc:
+                error = "未找到 hipcc"
+            elif not hip_ok:
+                error = hip_error or "hipcc 无法运行"
+            elif not root_exists:
+                error = "未找到 ROCm / HIP SDK 安装目录"
+            elif not clang:
+                error = "未找到 ROCm clang++ 编译器（HIP SDK 不完整）"
+        if installed and root is not None:
+            # Export both variables: hipcc/hipconfig and CMake's HIP support read HIP_PATH and/or
+            # ROCM_PATH; on Windows hipconfig falls back to /opt/rocm when ROCM_PATH is unset, so
+            # child processes (builds, hipconfig calls) need it set too.
+            for env_name in ("ROCM_PATH", "HIP_PATH"):
+                if not os.environ.get(env_name) or not is_dir_safe(os.environ[env_name]):
+                    os.environ[env_name] = str(root)
         info.update(
             {
-                "installed": bool(hipcc and root),
+                "installed": installed,
+                "detected": detected,
+                "error": error,
                 "version": version,
                 "hip_version": hip_version,
-                "path": root,
+                "path": str(root) if root_exists and root is not None else "",
                 "hipcc": hipcc,
+                "hipconfig": hipconfig,
                 "clang": clang,
             }
         )
@@ -330,19 +551,29 @@ class Platform:
         nvcc = self.find_nvcc()
         version = ""
         arch = ""
+        error = ""
+        ok = False
         if nvcc:
-            import re
-
             self._prepend_env_path([Path(nvcc).parent])
-            _rc, out = run([nvcc, "--version"], 10)
+            rc, out = run([nvcc, "--version"], 10)
             match = re.search(r"release (\d+\.\d+)", out)
-            if match:
+            if rc == 0 and match:
                 version = match.group(1)
+                ok = True
+            else:
+                error = first_line(out) or f"nvcc 无法运行（退出码 {rc}）"
         for gpu in self.nvidia_gpus():
             if gpu.get("arch"):
                 arch = gpu["arch"]
                 break
-        return {"installed": bool(nvcc), "nvcc": nvcc, "version": version, "arch": arch}
+        return {
+            "installed": ok,
+            "detected": bool(nvcc),
+            "nvcc": nvcc,
+            "version": version,
+            "arch": arch,
+            "error": "" if ok else error,
+        }
 
     def vulkan(self) -> dict:
         return {
@@ -371,14 +602,41 @@ class Platform:
             "pkg-config",
         ]
 
+    def _probe_tool(self, name: str, path: str) -> dict:
+        """Verify a tool found on PATH is runnable and returns sane output."""
+        if name == "cl":
+            return {"ok": bool(path), "version": "", "error": ""}
+        probe = probe_tool(path, ["--version"])
+        if probe["ok"] and name == "cmake":
+            if "cmake version" not in probe["version"].lower():
+                return {
+                    "ok": False,
+                    "version": probe["version"],
+                    "error": f"cmake --version 输出异常：{probe['version']}",
+                }
+            if not cmake_resources_present(path):
+                return {
+                    "ok": False,
+                    "version": probe["version"],
+                    "error": "缺少 CMake Modules 文件（安装不完整）",
+                }
+        if probe["ok"] and name == "git" and "git version" not in probe["version"].lower():
+            return {
+                "ok": False,
+                "version": probe["version"],
+                "error": f"git --version 输出异常：{probe['version']}",
+            }
+        return probe
+
     def tools(self) -> dict:
         tools = {}
         for name in self.tool_names():
             path = shutil.which(name) or ""
-            version = ""
-            if path and name != "cl":
-                version = tool_version(path, ["--version"])
-            tools[name] = {"path": path, "version": version}
+            if not path:
+                tools[name] = {"path": "", "version": "", "ok": False, "error": ""}
+                continue
+            probe = self._probe_tool(name, path)
+            tools[name] = {"path": path, "version": "", **probe}
         return tools
 
 

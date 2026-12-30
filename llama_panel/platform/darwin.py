@@ -12,7 +12,7 @@ import platform as _pyplatform
 import shutil
 from pathlib import Path
 
-from .base import PosixPlatform, first_line, run
+from .base import PosixPlatform, first_line, is_dir_safe, run
 
 
 class DarwinPlatform(PosixPlatform):
@@ -64,8 +64,14 @@ class DarwinPlatform(PosixPlatform):
         self._prepend_env_path([self.managed_tools_dir() / "cmake" / "bin"])
         tools = super().tools()
         for name in ("git", "make", "cc", "c++", "clang", "clang++"):
-            tools.setdefault(name, {"path": "", "version": ""})
-        tools["xcode"] = {"path": self._xcode_path(), "version": ""}
+            tools.setdefault(name, {"path": "", "version": "", "ok": False, "error": ""})
+        xcode_path = self._xcode_path()
+        tools["xcode"] = {
+            "path": xcode_path,
+            "version": "",
+            "ok": bool(xcode_path) and is_dir_safe(xcode_path),
+            "error": "" if xcode_path else "未安装 Xcode Command Line Tools",
+        }
         return tools
 
     # -- hardware ------------------------------------------------------------
@@ -145,10 +151,21 @@ class DarwinPlatform(PosixPlatform):
             for prefix in prefixes
             for name in ("libvulkan.dylib", "libvulkan.1.dylib")
         )
+        glslc_ok = False
+        glslc_error = ""
+        if glslc:
+            rc_g, out_g = run([glslc, "--version"], 8)
+            lowered = out_g.lower()
+            glslc_ok = rc_g == 0 and any(word in lowered for word in ("shaderc", "glslc", "glslang"))
+            if not glslc_ok:
+                glslc_error = first_line(out_g) or f"退出码 {rc_g}"
         return {
-            "available": bool(glslc and headers and loader),
+            "available": bool(glslc_ok and headers and loader),
+            "detected": bool(glslc or headers or loader),
             "icds": [],
             "loader": loader,
             "headers": headers,
             "glslc": glslc,
+            "glslc_ok": glslc_ok,
+            "glslc_error": glslc_error,
         }
