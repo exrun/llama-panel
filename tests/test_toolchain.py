@@ -184,10 +184,13 @@ def test_extract_archive_handles_root_level_zip(tmp_path):
 
 
 def test_install_cmake_portable(monkeypatch, tmp_path):
-    archive = tmp_path / "cmake-4.5.2-linux-x86_64.tar.gz"
+    machine = toolchain._platform.machine().lower()
+    arch = "aarch64" if machine in ("aarch64", "arm64") else "x86_64"
+    asset_name = f"cmake-4.5.2-linux-{arch}.tar.gz"
+    archive = tmp_path / asset_name
     with tarfile.open(archive, "w:gz") as bundle:
         data = b"#!/bin/sh\n"
-        info = tarfile.TarInfo("cmake-4.5.2-linux-x86_64/bin/cmake")
+        info = tarfile.TarInfo(f"cmake-4.5.2-linux-{arch}/bin/cmake")
         info.size = len(data)
         bundle.addfile(info, io.BytesIO(data))
     size = archive.stat().st_size
@@ -199,7 +202,7 @@ def test_install_cmake_portable(monkeypatch, tmp_path):
             "v4.5.2",
             [
                 {
-                    "name": "cmake-4.5.2-linux-x86_64.tar.gz",
+                    "name": asset_name,
                     "url": "https://example.invalid/cmake.tar.gz",
                     "size": size,
                 }
