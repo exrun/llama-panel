@@ -45,6 +45,8 @@ class Server:
         self._handle = None
         self.started_at = time.time()
         self._finished_at: float | None = None
+        # Health checks go to localhost and must never be routed through an http proxy.
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     # -- 状态 ---------------------------------------------------------
     def _set_state(self, state: str, detail: str = "") -> None:
@@ -137,7 +139,7 @@ class Server:
             headers["Authorization"] = f"Bearer {self.api_key}"
         request = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(request, timeout=1.5) as response:
+            with self._opener.open(request, timeout=1.5) as response:
                 return response.status == 200
         except urllib.error.HTTPError as exc:
             return exc.code == 200

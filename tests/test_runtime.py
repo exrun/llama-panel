@@ -76,7 +76,11 @@ def make_server(tmp_path, mode="ok"):
     return server, port, lines
 
 
-def test_start_health_check_and_stop(tmp_path):
+def test_start_health_check_and_stop(tmp_path, monkeypatch):
+    # A system proxy must not intercept health checks to localhost.
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("no_proxy", "")
     server, port, lines = make_server(tmp_path)
     assert server.start() is True
     assert wait_for(lambda: server.state == "ready")

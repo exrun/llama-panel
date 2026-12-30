@@ -208,7 +208,10 @@ def test_presets_spec_section_and_preview(qapp, tmp_path):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="fake llama-server is a POSIX shell script")
-def test_run_page_start_stop_restart(qapp, tmp_path):
+def test_run_page_start_stop_restart(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("no_proxy", "")
     cfg, _src, _bindir = _make_cfg(tmp_path)
     port = 18322
     fake_server = tmp_path / "fake_server.py"
