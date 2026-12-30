@@ -22,6 +22,7 @@ llama_panel/
 │   ├── estimate.py         VRAM/RAM estimator for a preset
 │   ├── presets.py          arg specs → argv, spec-decoding capabilities, compat rules
 │   ├── runtime.py          llama-server process, log streaming, /health, stop
+│   ├── downloader.py       mirror/proxy/direct speed-test routing + progress streaming
 │   ├── toolchain.py        environment checks + cross-platform toolchain installation
 │   └── tasks.py            single-worker job queue with streaming logs + cancel
 ├── ui_qt/                  Qt 6 (PySide6) interface
@@ -84,7 +85,9 @@ Hardware probes use native tools per OS: Linux reads `/proc`, `/sys/class/drm`, 
 
 - On the **Environment** page each missing entry has an *Install* button; *Install all missing tools* queues all missing base tools. On startup `MainWindow.environment_check_on_startup()` opens a dialog pointing to this page when base tools are missing.
 - Clicking *Build & Install* on a repository refreshes tool state (Windows registry/PATH + known locations), calls `missing_for_profile()` and, if anything is missing, shows a confirmation with sizes; the same build job then runs `install_and_verify()` (install → fresh `detect(force=True)` → verify all requested components) and continues into `builder.build()` with the refreshed info.
-- Installation mechanisms: portable CMake from GitHub releases on all platforms; portable MinGit on Windows; Visual Studio 2022 Build Tools bootstrapper (UAC, `VCTools` workload + Windows SDK); CUDA via `winget` (`Nvidia.CUDA`) on Windows, NVIDIA repo / distro package on Linux; Vulkan SDK via `winget` (`KhronosGroup.VulkanSDK`) on Windows, distro packages on Linux; Linux package managers (`apt-get`/`dnf`/`pacman`/`zypper`) through `pkexec` or passwordless `sudo` (or directly when root); Xcode Command Line Tools (`xcode-select --install`, waiting for the GUI install to finish) on macOS. Downloads stream progress into the job log and are cached under `cache/downloads/`.
+- Installation mechanisms: portable CMake from GitHub releases on all platforms; portable MinGit on Windows; Visual Studio 2022 Build Tools bootstrapper (UAC, `VCTools` workload + Windows SDK); CUDA via `winget` (`Nvidia.CUDA`) on Windows, NVIDIA repo / distro package on Linux; Vulkan SDK via `winget` (`KhronosGroup.VulkanSDK`) on Windows, distro packages on Linux; Linux package managers (`apt-get`/`dnf`/`pacman`/`zypper`) through `pkexec` or passwordless `sudo` (or directly when root); Xcode Command Line Tools (`xcode-select --install`, waiting for the GUI install to finish) on macOS. Downloads are cached under `cache/downloads/`.
+- **Download routing** (`services/downloader.py`): `system_proxies()` discovers environment proxies plus OS settings (Windows registry `ProxyEnable`/`ProxyServer`, macOS `scutil --proxy`, GNOME `gsettings`); `build_candidates()` orders domestic GitHub mirrors → system proxies → direct. `probe_all()` fetches a bounded range from every candidate concurrently (5 s timeout) and `download_file()` picks the fastest working route, falling back to next-fastest on failure and retrying. GitHub release metadata uses `fetch_json_fastest()` with the same route set and `FALLBACK_RELEASES` in `toolchain.py` as a last resort.
+- **Progress and liveness**: the streamed downloader updates `job.progress` (banner percent) and logs size/speed/ETA every 5% or 2 s; `_run_elevated()` on Windows runs the elevated installer in a thread while emitting a heartbeat every 15 s, and the main window banner shows elapsed time for indeterminate jobs. Install components get a sub-range of the job progress so multi-tool installs advance smoothly.
 - Manual-only cases (e.g. ROCm on non-Arch Linux, Vulkan SDK on macOS) keep a manual hint/link and are reported before queuing a build instead of failing silently.
 
 ## Official repository download
@@ -137,6 +140,7 @@ Jobs run one at a time via `tasks.TaskCenter`; cancellation sends `"term"` to th
 - fake `rocminfo`/`hipconfig` output covers the Linux platform probe;
 - fake `llama-cli`/`llama-server` shell scripts cover install probing (skipped on Windows);
 - `tests/test_ui_qt.py` drives the real Qt main window with `QT_QPA_PLATFORM=offscreen`: renders every page, checks the speculative-decoding/preview logic, build missing-tool confirmation/install-then-build flow, download-official button placement and runs start → stop → restart against the fake server;
-- `tests/test_toolchain.py` covers component status for Linux/Windows/macOS, installability/package selection, archive extraction, portable CMake installation and `install_and_verify()`.
+- `tests/test_toolchain.py` covers component status for Linux/Windows/macOS, installability/package selection, archive extraction, portable CMake installation and `install_and_verify()`;
+- `tests/test_downloader.py` covers proxy parsing (Windows/macOS/environment), candidate ordering, fastest-route selection, fallback order, streamed progress/size checks and JSON route fallback without any network access.
 
 `python3 -m llama_panel --selftest --out <dir>` renders all pages to PNG headlessly (used locally and by the Windows build script) and is also handy for manual UI checks.

@@ -98,6 +98,10 @@ make run            # 或 make install（安装到 ~/.local）/ make uninstall
 
 自动安装的工具会放在系统标准位置或面板数据目录的 `tools/` 下，下载包缓存在 `cache/downloads/`。面板会自动刷新 Windows 注册表 PATH 与常见安装目录，因此即使用 `winget install cmake` 安装时面板已经打开，也会在重新检测或点击编译时识别到。
 
+**国内下载优化**：每次从 GitHub 下载前，面板会并发测速所有可用线路——国内 GitHub 镜像（ghproxy.net、gh-proxy.com、ghfast.top 等）、检测到的系统代理（环境变量、Windows 注册表代理、macOS `scutil --proxy`、GNOME `gsettings`）和直连——然后选择最快的可用线路下载。若下载中途失败会自动切换到次快线路重试。GitHub 版本信息查询同样走测速选择，API 全部不可达时使用内置回退版本信息。
+
+**下载进度**：下载时任务横幅实时显示百分比，日志大约每 5%（或每 2 秒）输出已下载/总大小、当前速度和预计剩余时间。无法显示百分比的阶段（例如 winget 下载安装 CUDA Toolkit）会显示动态进度条、横幅中的已等待时间，并且每 15 秒输出一条等待提示，避免看起来像卡死。
+
 安装前会显示预估大小：CMake 约 60 MB、MinGit 约 50 MB、Vulkan SDK 约 1–2 GB、CUDA 约 3–4 GB、MSVC Build Tools 约 4–8 GB。安装需要联网；取消管理员授权会安全中止。
 
 ## 数据位置

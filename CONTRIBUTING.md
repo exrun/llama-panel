@@ -45,7 +45,7 @@ Windows packaging helpers live in `packaging/windows/` (see its README).
 - Add a test under `tests/` for every service/platform/UI change. Tests must not require a display, network, or a real llama.cpp checkout.
 - `tests/gguf_util.py` can generate minimal GGUF files (metadata, tensors, shards) for model-scanning tests.
 - Qt tests need `PySide6-Essentials` and set `QT_QPA_PLATFORM=offscreen`; they skip automatically when PySide6 is missing.
-- Toolchain tests must never touch the network or run real package managers/installers; mock `_github_assets` / `_download_file` / `run_command` instead (see `tests/test_toolchain.py`).
+- Toolchain/download tests must never touch the network or run real package managers/installers; mock `_github_assets` / `_download_file` / `probe_all` / `_stream_download` / `run_command` instead (see `tests/test_toolchain.py` and `tests/test_downloader.py`).
 - Run `make test` and `make lint` before opening a PR.
 
 ## Commits and pull requests

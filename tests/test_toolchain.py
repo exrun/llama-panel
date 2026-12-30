@@ -198,7 +198,7 @@ def test_install_cmake_portable(monkeypatch, tmp_path):
     monkeypatch.setattr(
         toolchain,
         "_github_assets",
-        lambda repo: (
+        lambda repo, job=None: (
             "v4.5.2",
             [
                 {
@@ -210,7 +210,7 @@ def test_install_cmake_portable(monkeypatch, tmp_path):
         ),
     )
 
-    def fake_download(job, url, dest, label):
+    def fake_download(job, url, dest, label, **kwargs):
         shutil.copyfile(archive, dest)
 
     monkeypatch.setattr(toolchain, "_download_file", fake_download)
@@ -279,6 +279,18 @@ def test_install_and_verify_rejects_manual_only(monkeypatch):
     with pytest.raises(toolchain.ToolchainError) as excinfo:
         toolchain.install_and_verify(job, ["rocm"], info)
     assert "ROCm" in str(excinfo.value)
+
+
+def test_github_assets_falls_back_to_bundled_release(monkeypatch):
+    def offline(url, timeout=8.0):
+        raise toolchain.ToolchainError("offline")
+
+    monkeypatch.setattr(toolchain, "_http_json", offline)
+    job = Job("toolchain", "test")
+    tag, assets = toolchain._github_assets("Kitware/CMake", job)
+    assert tag == "v4.5.2"
+    assert any(asset["name"].endswith("windows-x86_64.zip") for asset in assets)
+    assert any("内置回退版本" in line for line in job.log)
 
 
 def test_ps_quote_escapes_single_quotes():

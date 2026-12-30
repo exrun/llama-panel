@@ -332,6 +332,9 @@ class MainWindow(QMainWindow):
             text = job.title
             if running and job.progress >= 0:
                 text = f"{job.title} · {job.progress * 100:.0f}%"
+            elif running and job.started_at:
+                elapsed = int(max(0.0, time.time() - job.started_at))
+                text = f"{job.title} · 进行中（已等待 {elapsed} 秒）"
             elif job.status == "ok":
                 text = f"完成 · {job.title}"
             elif job.status == "failed":

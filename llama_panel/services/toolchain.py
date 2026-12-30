@@ -8,21 +8,20 @@ Line Tools on macOS.
 
 from __future__ import annotations
 
-import json
 import os
 import platform as _platform
 import shlex
 import shutil
 import tarfile
+import threading
 import time
-import urllib.request
 import zipfile
 from pathlib import Path
 
 from ..platform import current as current_platform
 from ..platform.base import is_file_safe
 from ..platform.base import run as _run_tool
-from . import detect
+from . import detect, downloader
 from .tasks import Cancelled, capture, run_command
 
 LABELS = {
@@ -52,6 +51,36 @@ CMAKE_ASSET_SUFFIX = {
 
 VS_BOOTSTRAPPER_URL = "https://aka.ms/vs/17/release/vs_BuildTools.exe"
 WINGET_PACKAGES = {"cuda": "Nvidia.CUDA", "vulkan": "KhronosGroup.VulkanSDK"}
+
+# Used only when the GitHub release API cannot be reached through any route/mirror.
+FALLBACK_RELEASES = {
+    "Kitware/CMake": (
+        "v4.5.2",
+        [
+            {
+                "name": f"cmake-4.5.2-{suffix}",
+                "url": f"https://github.com/Kitware/CMake/releases/download/v4.5.2/cmake-4.5.2-{suffix}",
+                "size": 0,
+            }
+            for suffix in (
+                "windows-x86_64.zip",
+                "linux-x86_64.tar.gz",
+                "linux-aarch64.tar.gz",
+                "macos-universal.tar.gz",
+            )
+        ],
+    ),
+    "git-for-windows/git": (
+        "v2.56.1.windows.2",
+        [
+            {
+                "name": "MinGit-2.56.1.2-64-bit.zip",
+                "url": "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip",
+                "size": 0,
+            }
+        ],
+    ),
+}
 
 
 class ToolchainError(RuntimeError):
@@ -438,103 +467,63 @@ def _downloads_dir() -> Path:
     return path
 
 
-def _http_json(url: str, timeout: float = 30) -> dict:
-    request = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "llama-panel",
-            "Accept": "application/vnd.github+json",
-        },
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
+def _http_json(url: str, timeout: float = 8.0) -> dict:
+    try:
+        return downloader.fetch_json_fastest(url, timeout=timeout)
+    except downloader.DownloadError as exc:
+        raise ToolchainError(str(exc)) from exc
 
 
-def _github_assets(repo: str) -> tuple[str, list[dict]]:
-    data = _http_json(f"https://api.github.com/repos/{repo}/releases/latest")
-    assets = []
-    for asset in data.get("assets", []):
-        assets.append(
-            {
-                "name": str(asset.get("name", "")),
-                "url": str(asset.get("browser_download_url", "")),
-                "size": int(asset.get("size", 0) or 0),
-            }
-        )
-    return str(data.get("tag_name", "")), assets
-
-
-def _download_file(job, url: str, dest: Path, label: str, attempts: int = 3) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    temp = dest.with_name(dest.name + ".part")
-    job.add_line(f"下载 {label}：{url}")
-    curl = shutil.which("curl")
-    if curl:
-        try:
-            rc = run_command(
-                job,
-                [
-                    curl,
-                    "--location",
-                    "--fail",
-                    "--silent",
-                    "--show-error",
-                    "--retry",
-                    "3",
-                    "--retry-delay",
-                    "2",
-                    "--connect-timeout",
-                    "30",
-                    "--output",
-                    str(temp),
-                    url,
-                ],
+def _github_assets(repo: str, job=None) -> tuple[str, list[dict]]:
+    if job is not None:
+        job.add_line(f"查询 {repo} 最新版本（自动选择国内镜像 / 系统代理 / 直连）…")
+    try:
+        data = _http_json(f"https://api.github.com/repos/{repo}/releases/latest")
+        assets = []
+        for asset in data.get("assets", []):
+            assets.append(
+                {
+                    "name": str(asset.get("name", "")),
+                    "url": str(asset.get("browser_download_url", "")),
+                    "size": int(asset.get("size", 0) or 0),
+                }
             )
-        except Cancelled:
-            temp.unlink(missing_ok=True)
-            raise
-        if rc == 0 and temp.is_file() and temp.stat().st_size > 0:
-            temp.replace(dest)
-            job.add_line(f"下载完成：{label}（{dest.stat().st_size / 1048576:.1f} MB）")
-            return
-        temp.unlink(missing_ok=True)
-        job.add_line("curl 下载失败，改用内置下载器重试…")
-    last_error: Exception | None = None
-    for attempt in range(1, attempts + 1):
-        request = urllib.request.Request(url, headers={"User-Agent": "llama-panel"})
-        last_bucket = -1
-        try:
-            with urllib.request.urlopen(request, timeout=90) as response, open(temp, "wb") as handle:
-                total = int(response.headers.get("Content-Length") or 0)
-                done = 0
-                while True:
-                    if job.cancel_event.is_set():
-                        raise Cancelled()
-                    chunk = response.read(256 * 1024)
-                    if not chunk:
-                        break
-                    handle.write(chunk)
-                    done += len(chunk)
-                    if total:
-                        percent = int(done * 100 / total)
-                        bucket = percent // 10
-                        if bucket != last_bucket:
-                            last_bucket = bucket
-                            job.add_line(
-                                f"  {label}: {percent}% ({done / 1048576:.1f} / {total / 1048576:.1f} MB)"
-                            )
-            temp.replace(dest)
-            return
-        except Cancelled:
-            temp.unlink(missing_ok=True)
-            raise
-        except Exception as exc:  # noqa: BLE001
-            last_error = exc
-            temp.unlink(missing_ok=True)
-            if attempt < attempts:
-                job.add_line(f"下载 {label} 失败（{exc}），正在重试 {attempt}/{attempts - 1}…")
-                time.sleep(1.5 * attempt)
-    raise ToolchainError(f"下载 {label} 失败：{last_error}")
+        if not assets:
+            raise ToolchainError("版本信息里没有下载文件")
+        return str(data.get("tag_name", "")), assets
+    except Exception as exc:  # noqa: BLE001 - fall back to bundled release metadata
+        fallback = FALLBACK_RELEASES.get(repo)
+        if fallback is None:
+            if isinstance(exc, ToolchainError):
+                raise
+            raise ToolchainError(f"查询最新版本失败：{exc}") from exc
+        tag, assets = fallback
+        if job is not None:
+            job.add_line(
+                f"无法获取最新版本信息（{exc}），使用内置回退版本 {tag}；下载时仍会测速选择最快线路。"
+            )
+        return tag, [dict(asset) for asset in assets]
+
+
+def _download_file(
+    job,
+    url: str,
+    dest: Path,
+    label: str,
+    expected_size: int = 0,
+    progress_range: tuple[float, float] | None = None,
+) -> None:
+    try:
+        downloader.download_file(
+            job,
+            url,
+            Path(dest),
+            label,
+            expected_size=expected_size,
+            progress_range=progress_range,
+        )
+    except downloader.DownloadError as exc:
+        raise ToolchainError(str(exc)) from exc
 
 
 def _extract_archive(job, archive: Path, dest: Path, expected_rel: Path) -> None:
@@ -589,7 +578,7 @@ def _install_cmake(job, info: dict, entry: dict) -> None:
     if not suffix:
         raise ToolchainError(f"当前平台暂不支持自动下载 CMake（{key}/{arch}）")
     job.add_line("查询最新 CMake 版本…")
-    tag, assets = _github_assets("Kitware/CMake")
+    tag, assets = _github_assets("Kitware/CMake", job)
     matches = [a for a in assets if a["name"].startswith("cmake-") and a["name"].endswith(suffix)]
     if not matches:
         raise ToolchainError(f"没有找到适用于 {key}/{arch} 的 CMake 安装包")
@@ -600,10 +589,12 @@ def _install_cmake(job, info: dict, entry: dict) -> None:
     if archive.is_file() and (not expected_size or archive.stat().st_size == expected_size):
         job.add_line("使用已下载的 CMake 安装包缓存")
     else:
-        _download_file(job, asset["url"], archive, asset["name"])
+        _download_file(job, asset["url"], archive, asset["name"], expected_size=expected_size)
     dest = current_platform().managed_tools_dir() / "cmake"
     executable = "cmake.exe" if key == "windows" else "cmake"
     expected = Path("bin") / executable
+    progress_end = getattr(job, "_progress_range", (0.02, 0.90))[1]
+    job.progress = progress_end
     job.add_line(f"解压 CMake 到 {dest}…")
     _extract_archive(job, archive, dest, expected)
     if not (dest / expected).is_file():
@@ -612,7 +603,7 @@ def _install_cmake(job, info: dict, entry: dict) -> None:
 
 def _install_git_windows(job, info: dict, entry: dict) -> None:
     job.add_line("查询最新 Git for Windows（MinGit）版本…")
-    tag, assets = _github_assets("git-for-windows/git")
+    tag, assets = _github_assets("git-for-windows/git", job)
     matches = [
         a
         for a in assets
@@ -628,8 +619,10 @@ def _install_git_windows(job, info: dict, entry: dict) -> None:
     if archive.is_file() and (not asset["size"] or archive.stat().st_size == asset["size"]):
         job.add_line("使用已下载的 MinGit 安装包缓存")
     else:
-        _download_file(job, asset["url"], archive, asset["name"])
+        _download_file(job, asset["url"], archive, asset["name"], expected_size=asset["size"])
     dest = current_platform().managed_tools_dir() / "git"
+    progress_end = getattr(job, "_progress_range", (0.02, 0.90))[1]
+    job.progress = progress_end
     job.add_line(f"解压 MinGit 到 {dest}…")
     _extract_archive(job, archive, dest, Path("cmd") / "git.exe")
     if not (dest / "cmd" / "git.exe").is_file():
@@ -649,10 +642,38 @@ def _run_elevated(job, exe: str, args: list[str], label: str) -> None:
         f"$p = Start-Process -FilePath {_ps_quote(exe)} -ArgumentList @({ps_args}) "
         "-Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode"
     )
-    rc = run_command(
-        job,
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
-    )
+    command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]
+    outcome: dict = {}
+
+    def runner() -> None:
+        try:
+            outcome["rc"] = run_command(job, command)
+        except BaseException as exc:  # noqa: BLE001 - propagate to the job thread
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=runner, daemon=True)
+    worker.start()
+    started = time.monotonic()
+    last_report = started
+    cancel_noted = False
+    while worker.is_alive():
+        worker.join(timeout=0.5)
+        if not worker.is_alive():
+            break
+        now = time.monotonic()
+        if job.cancel_event.is_set() and not cancel_noted:
+            cancel_noted = True
+            job.add_line("已请求取消，但系统安装程序正在运行，请等待它结束或手动关闭安装进程。")
+        if now - last_report >= 15.0:
+            last_report = now
+            elapsed = int(now - started)
+            job.add_line(
+                f"仍在安装 {label}… 已等待 {elapsed // 60} 分 {elapsed % 60} 秒"
+                "（安装程序可能正在下载文件，请耐心等待）"
+            )
+    if "error" in outcome:
+        raise outcome["error"]
+    rc = outcome.get("rc", 1)
     if rc in (3010, 1641):
         job.add_line("安装程序提示需要重启系统才能完全生效，请重启后再继续。")
         return
@@ -663,12 +684,28 @@ def _run_elevated(job, exe: str, args: list[str], label: str) -> None:
         raise ToolchainError(f"{label} 安装失败（退出码 {rc}），请查看日志")
 
 
+def _progress_range(job) -> tuple[float, float]:
+    return getattr(job, "_progress_range", (0.02, 0.90))
+
+
 def _install_windows_msvc(job, info: dict, entry: dict) -> None:
+    start_prog, end_prog = _progress_range(job)
+    download_end = start_prog + (end_prog - start_prog) * 0.2
     exe = _downloads_dir() / "vs_BuildTools.exe"
     if not (exe.is_file() and exe.stat().st_size > 100_000):
         job.add_line("下载 Visual Studio Build Tools 引导程序…")
-        _download_file(job, VS_BOOTSTRAPPER_URL, exe, "vs_BuildTools.exe")
-    job.add_line("开始安装 MSVC C++ 生成工具与 Windows SDK（约 4–8 GB，可能需要 10–20 分钟）…")
+        _download_file(
+            job,
+            VS_BOOTSTRAPPER_URL,
+            exe,
+            "vs_BuildTools.exe",
+            progress_range=(start_prog, download_end),
+        )
+    job.progress = -1.0
+    job.add_line(
+        "开始安装 MSVC C++ 生成工具与 Windows SDK（约 4–8 GB，可能需要 10–20 分钟，"
+        "每隔 15 秒会输出一次等待提示）…"
+    )
     _run_elevated(
         job,
         str(exe),
@@ -682,13 +719,18 @@ def _install_windows_msvc(job, info: dict, entry: dict) -> None:
         ],
         "MSVC Build Tools",
     )
+    job.progress = end_prog
 
 
 def _install_windows_cuda(job, info: dict, entry: dict) -> None:
     winget = _winget_path()
     if not winget:
         raise ToolchainError(entry.get("install_hint") or "未找到 winget，无法自动安装 CUDA Toolkit")
-    job.add_line("开始安装 NVIDIA CUDA Toolkit（约 3–4 GB，可能需要 10–20 分钟）…")
+    job.progress = -1.0
+    job.add_line(
+        "开始安装 NVIDIA CUDA Toolkit（约 3–4 GB，可能需要 10–20 分钟，"
+        "winget 下载与安装过程每隔 15 秒会输出等待提示）…"
+    )
     _run_elevated(
         job,
         winget,
@@ -705,13 +747,15 @@ def _install_windows_cuda(job, info: dict, entry: dict) -> None:
         ],
         "CUDA Toolkit",
     )
+    job.progress = _progress_range(job)[1]
 
 
 def _install_windows_vulkan(job, info: dict, entry: dict) -> None:
     winget = _winget_path()
     if not winget:
         raise ToolchainError(entry.get("install_hint") or "未找到 winget，无法自动安装 Vulkan SDK")
-    job.add_line("开始安装 Vulkan SDK（约 1–2 GB）…")
+    job.progress = -1.0
+    job.add_line("开始安装 Vulkan SDK（约 1–2 GB，可能需要数分钟，每隔 15 秒会输出等待提示）…")
     _run_elevated(
         job,
         winget,
@@ -728,6 +772,7 @@ def _install_windows_vulkan(job, info: dict, entry: dict) -> None:
         ],
         "Vulkan SDK",
     )
+    job.progress = _progress_range(job)[1]
 
 
 def _absolute_argv(argv: list[str]) -> list[str]:
@@ -951,6 +996,10 @@ def install_components(job, entries: list[dict], info: dict | None = None) -> No
     job.progress = -1.0
     for index, entry in enumerate(entries, start=1):
         component_id = entry["id"]
+        job._progress_range = (
+            0.02 + 0.90 * (index - 1) / total,
+            0.02 + 0.90 * index / total,
+        )
         job.add_line("")
         job.add_line(f"[{index}/{total}] 安装 {entry['label']}…")
         if component_id == "cmake":

@@ -445,6 +445,30 @@ def test_startup_environment_check_opens_environment_page(qapp, tmp_path, monkey
         win.close()
 
 
+def test_task_banner_shows_percent_and_indeterminate_elapsed(qapp, tmp_path):
+    from llama_panel.services.tasks import Job
+
+    cfg, *_ = _make_cfg(tmp_path)
+    win = _make_window(qapp, cfg)
+    try:
+        job = Job("install", "安装 · CMake")
+        job.status = "running"
+        job.started_at = time.time() - 5
+        job.progress = 0.42
+        win.tasks.current = job
+        win._sync_tasks()
+        assert "42%" in win.banner_label.text()
+        assert win.banner_progress.maximum() == 1000
+
+        job.progress = -1.0
+        win._sync_tasks()
+        assert "已等待" in win.banner_label.text()
+        assert win.banner_progress.maximum() == 0
+    finally:
+        win.tasks.current = None
+        win.close()
+
+
 def test_theme_uses_point_font_sizes(qapp):
     import re
 

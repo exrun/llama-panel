@@ -99,6 +99,10 @@ make run            # or: make install (to ~/.local) / make uninstall
 
 Tools installed by the panel are placed in the standard system location or under the panel's data directory (`tools/`); downloads are cached in `cache/downloads/`. Windows PATH and known install locations are refreshed automatically, so tools installed with `winget install cmake` are picked up even if the panel was already running — or press *Re-detect* on the Environment page.
 
+**Download routing (China-friendly):** before every GitHub download the panel tests the available routes concurrently — domestic GitHub mirrors (ghproxy.net, gh-proxy.com, ghfast.top, …), the detected system proxy (environment variables, Windows registry proxy settings, macOS `scutil --proxy`, GNOME `gsettings`) and a direct connection — then uses the fastest working route. If that route fails mid-download it falls back to the next-fastest route, then retries. GitHub release metadata uses the same route selection, with a bundled fallback version if the API is unreachable.
+
+**Progress:** downloads stream with a live percentage in the task banner and log lines every 5% (or every 2 seconds) showing downloaded/total size, current speed and estimated time remaining. Indeterminate phases (for example winget installing the CUDA Toolkit) show an animated progress bar, elapsed time in the banner, and a heartbeat log line every 15 seconds so the app never looks frozen.
+
 Sizes are shown before installing. Expect roughly 60 MB for CMake, 50 MB for MinGit, 1–2 GB for the Vulkan SDK, 3–4 GB for CUDA and 4–8 GB for MSVC Build Tools. Installation requires an internet connection; cancelling the administrator prompt aborts safely.
 
 ## Data locations
