@@ -87,6 +87,18 @@
     {
       "pattern": "CMake Error: Error: generator : Ninja",
       "hint": "找不到 Ninja。安装 ninja-build，或把生成器改成 Unix Makefiles。"
+    },
+    {
+      "pattern": "error STL1000|Unexpected compiler version, expected Clang",
+      "hint": "VS 2026 的 MSVC STL 需要 Clang 20+，ROCm 5.7 的 Clang 17 不能直接使用；安装兼容 STL（如 C:\\Tools\\MSSTL-14.40）或启用 ROCm 5.7 gfx803 兼容模式（自动传 -nostdinc++ -isystem）。"
+    },
+    {
+      "pattern": "Instruction Combining seems stuck",
+      "hint": "ROCm 5.7 Clang 17 优化器在 ggml-cpu 的 AVX2/FMA 代码上会卡死；兼容模式会关闭 GGML_AVX2/FMA 并使用 -O2，确认构建配置没有覆盖这些选项。"
+    },
+    {
+      "pattern": "no matching function for call to 'hipStreamWaitEvent'|use of undeclared identifier '__shfl_xor_sync'|use of undeclared identifier '__ballot_sync'",
+      "hint": "当前 llama.cpp 使用了 ROCm 6.x 的 HIP API 或 warp 内置函数；ROCm 5.7 兼容模式会通过兼容头提供 2 参数 hipStreamWaitEvent 与 *_sync 宏，请确认使用兼容构建参数（hip_fp8.h shim）。"
     }
   ]
 }

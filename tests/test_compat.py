@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from llama_panel.services import builder, compat, rocm_support, toolchain
 
 
@@ -321,7 +323,7 @@ def _windows_base_info(msvc_generators, cuda_version="13.1", rocm_version=""):
                 "generators": list(msvc_generators),
             },
             "cl": {"path": "", "version": "", "ok": False},
-            "ninja": {"path": "", "version": "", "ok": False},
+            "ninja": {"path": "C:/ninja.exe", "version": "1.12", "ok": True},
             "vswhere": {"path": "C:/vswhere.exe", "version": ""},
         },
     }
@@ -461,3 +463,142 @@ def test_installs_env_for_applies_runtime_env():
 
     env = installs.env_for({"path": "C:/x", "runtime_env": {"HSA_OVERRIDE_GFX_VERSION": "8.0.3"}})
     assert env.get("HSA_OVERRIDE_GFX_VERSION") == "8.0.3"
+
+
+# -- ROCm 5.7 gfx803 legacy compatibility build -----------------------------------
+def _legacy_gfx803_info(tmp_path, compat_stl="C:/Tools/MSSTL-14.40"):
+    rocm_dir = tmp_path / "ROCm" / "5.7"
+    real_config = rocm_dir / "lib" / "cmake" / "hip" / "hip-config.cmake"
+    real_config.parent.mkdir(parents=True, exist_ok=True)
+    real_config.write_text("# fake hip config\n", encoding="utf-8")
+    info = _windows_base_info(["Visual Studio 18 2026"], cuda_version="", rocm_version="5.7.32000-193a0b56e")
+    info["gpus"] = [{"vendor": "amd", "name": "AMD Radeon RX 590 Series", "arch": "gfx803"}]
+    info["rocm"] = {
+        "installed": True,
+        "detected": True,
+        "version": "5.7.32000-193a0b56e",
+        "path": str(rocm_dir),
+        "hipcc": str(rocm_dir / "bin" / "hipcc.bat"),
+        "clang": str(rocm_dir / "bin" / "clang++.exe"),
+        "clang_c": str(rocm_dir / "bin" / "clang.exe"),
+        "clang_major": 17,
+        "supports_gfx803": True,
+        "compat_stl": compat_stl,
+        "error": "",
+    }
+    return info
+
+
+def test_hip_compat_legacy_gfx803_accepts_rocm_57_without_switching(tmp_path):
+    repo = tmp_path / "llama.cpp"
+    _write_hip_cmake(repo, "6.3")
+    info = _legacy_gfx803_info(tmp_path)
+    result = compat.hip_compat(info, repo)
+    assert result["ok"] is True and result["legacy"] is True
+    assert result["required"] == "6.3"
+    assert "兼容" in result["advice"] and "无需升级" in result["advice"]
+    assert compat.hip_compatible_tag("5.7") == "b6150"
+
+
+def test_preflight_and_generator_legacy_gfx803(tmp_path):
+    repo = tmp_path / "llama.cpp"
+    _write_hip_cmake(repo, "6.3")
+    profile = {
+        "backend": "hip",
+        "arch": "gfx803",
+        "generator": "Visual Studio 18 2026",
+        "build_dir": str(tmp_path / "build"),
+        "native": True,
+    }
+    info = _legacy_gfx803_info(tmp_path)
+    assert builder._effective_generator(profile, info) == "Ninja"
+    assert builder.hip_plan(profile, info)["legacy"] is True
+    items = builder.preflight(profile, {"path": str(repo)}, info)
+    assert not [item for item in items if item["level"] == "error"]
+    assert any(item["level"] == "info" and "ROCm 5.7 gfx803 兼容构建" in item["text"] for item in items)
+
+    profile_h = builder.make_profile({"id": "r", "path": str(repo)}, "hip", "gfx803", info)
+    assert profile_h["generator"] == "Ninja"
+
+
+def test_resolve_vars_legacy_gfx803_windows_compat_setup(tmp_path):
+    from llama_panel.services import config
+
+    repo = tmp_path / "llama.cpp"
+    _write_hip_cmake(repo, "6.3")
+    info = _legacy_gfx803_info(tmp_path)
+    profile = {"backend": "hip", "arch": "gfx803", "native": True}
+    variables = builder.resolve_vars(profile, info, str(repo))
+
+    assert variables["GPU_TARGETS"] == "gfx803"
+    assert variables["GGML_HIP_MMQ_MFMA"] == "OFF"
+    assert variables["GGML_CUDA_FA"] == "OFF"
+    assert variables["GGML_NATIVE"] == "OFF"
+    assert variables["GGML_AVX2"] == "OFF" and variables["GGML_FMA"] == "OFF"
+    assert variables["GGML_OPENMP"] == "OFF" and variables["GGML_LLAMAFILE"] == "OFF"
+    assert variables["CMAKE_CXX_COMPILER"] == info["rocm"]["clang"]
+    assert variables["CMAKE_C_COMPILER"] == info["rocm"]["clang_c"]
+    flags = variables["CMAKE_CXX_FLAGS"]
+    assert "-nostdinc++" in flags and "C:/Tools/MSSTL-14.40" in flags
+    assert "-mfma" not in flags.split()
+    assert "--dependent-lib=msvcrt" in variables["CMAKE_CXX_FLAGS_RELEASE"]
+    assert variables["CMAKE_CXX_FLAGS_RELEASE"].startswith("-O2 ")
+    assert "WUFFS_CONFIG__AVOID_CPU_ARCH" in variables["CMAKE_C_FLAGS"]
+    # ROCm 5.7's hip-config.cmake asks for CMake 3.3, which CMake 4.x rejects by default.
+    assert variables["CMAKE_POLICY_VERSION_MINIMUM"] == "3.5"
+
+    legacy_dir = config.cache_dir() / "hip-legacy"
+    assert "-I" + (legacy_dir / "include").as_posix() in flags
+    assert (legacy_dir / "include" / "hip" / "hip_fp8.h").is_file()
+    assert (legacy_dir / "include" / "hip" / "hip_bf16.h").is_file()
+    assert Path(variables["hip_DIR"]) == legacy_dir / "cmake" / "hip"
+    version_file = (legacy_dir / "cmake" / "hip" / "hip-config-version.cmake").read_text(encoding="utf-8")
+    assert '"6.3.0"' in version_file
+    config_file = (legacy_dir / "cmake" / "hip" / "hip-config.cmake").read_text(encoding="utf-8")
+    assert "hip-config.cmake" in config_file
+
+    assert variables["GGML_CCACHE"] == "OFF"
+    launcher = Path(variables["CMAKE_CXX_COMPILER_LAUNCHER"])
+    assert launcher.is_file() and launcher.suffix.lower() == ".cmd"
+    assert "hip_legacy_compile.py" in launcher.read_text(encoding="utf-8")
+    assert (legacy_dir / "hip_legacy_compile.py").is_file()
+
+
+def test_resolve_vars_legacy_gfx803_falls_back_to_stl_shim_flags(tmp_path):
+    repo = tmp_path / "llama.cpp"
+    _write_hip_cmake(repo, "6.3")
+    info = _legacy_gfx803_info(tmp_path, compat_stl="")
+    variables = builder.resolve_vars({"backend": "hip", "arch": "gfx803", "native": True}, info, str(repo))
+    flags = variables["CMAKE_CXX_FLAGS"]
+    assert "-nostdinc++" not in flags
+    assert "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH=1" in flags
+    assert "-D__is_trivially_equality_comparable(...)=false" in flags
+    assert "-fno-cuda-host-device-constexpr" in flags
+    assert "-mfma" in flags.split()
+
+
+def test_prepend_windows_sdk_bin_adds_mt_tool_dir(tmp_path, monkeypatch):
+    sdk_bin = tmp_path / "PF86" / "Windows Kits" / "10" / "bin" / "10.0.26100.0" / "x64"
+    sdk_bin.mkdir(parents=True)
+    (sdk_bin / "mt.exe").write_text("", encoding="utf-8")
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "PF86"))
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "PF"))
+    env = {"PATH": r"C:\Windows"}
+    builder._prepend_windows_sdk_bin(env, {"platform": "windows"})
+    assert str(sdk_bin) in env["PATH"].split(";")
+    assert env["WindowsSdkVerBinPath"] == str(sdk_bin)
+
+
+def test_preflight_hip_windows_requires_ninja(tmp_path):
+    repo = tmp_path / "llama.cpp"
+    repo.mkdir()
+    profile = {
+        "backend": "hip",
+        "arch": "gfx1100",
+        "generator": "Visual Studio 17 2022",
+        "build_dir": str(tmp_path / "build"),
+    }
+    info = _windows_base_info(["Visual Studio 17 2022"], cuda_version="", rocm_version="5.7.0")
+    info["tools"]["ninja"] = {"path": "", "version": "", "ok": False}
+    items = builder.preflight(profile, {"path": str(repo)}, info)
+    assert any(item["level"] == "error" and "Ninja" in item["text"] for item in items)

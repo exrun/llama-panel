@@ -314,6 +314,86 @@ def test_windows_rocm_detects_hip_sdk_57_under_program_files(monkeypatch, tmp_pa
     assert os.environ["HIP_PATH"] == str(sdk)
 
 
+def _isolate_rocm_env(monkeypatch, tmp_path, pf):
+    monkeypatch.setenv("ProgramFiles", str(pf))
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "pf86"))
+    monkeypatch.setenv("SystemDrive", str(tmp_path / "sysdrive"))
+    monkeypatch.delenv("LLAMA_PANEL_MSSTL_DIR", raising=False)
+    for name in ("HIP_PATH", "HIP_DIR", "ROCM_PATH", "HIP_CLANG_PATH"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(base.shutil, "which", lambda name: None)
+
+
+def _fake_windows_rocm_run(sdk):
+    def fake_run(cmd, timeout=10, env=None):
+        name = Path(cmd[0]).name.lower()
+        if name.startswith("hipcc"):
+            return 0, "AMD clang version 17.0.0\nHIP version: 5.7.22880-1234\n"
+        if name.startswith("hipconfig") and cmd[1] == "-R":
+            return 0, str(sdk)
+        if name.startswith("hipconfig") and cmd[1] == "-l":
+            return 0, str(sdk / "lib")
+        return 1, ""
+
+    return fake_run
+
+
+def test_windows_rocm_parses_clang_version_and_finds_clang_c(monkeypatch, tmp_path):
+    pf, sdk, bin_dir = _make_windows_hip_sdk(
+        tmp_path,
+        files=("hipcc.exe", "hipconfig.exe", "clang++.exe", "clang.exe"),
+    )
+    _isolate_rocm_env(monkeypatch, tmp_path, pf)
+    monkeypatch.setattr(base, "run", _fake_windows_rocm_run(sdk))
+    info = WindowsPlatform().rocm()
+    assert info["installed"] is True
+    assert info["clang_version"] == "17.0.0"
+    assert info["clang_major"] == 17
+    assert info["clang_c"] == str(bin_dir / "clang.exe")
+    assert info["compat_stl"] == ""
+
+
+def test_windows_rocm_detects_gfx803_rocblas_kernels(monkeypatch, tmp_path):
+    pf, sdk, _bin_dir = _make_windows_hip_sdk(tmp_path)
+    _isolate_rocm_env(monkeypatch, tmp_path, pf)
+    monkeypatch.setattr(base, "run", _fake_windows_rocm_run(sdk))
+    assert WindowsPlatform().rocm()["supports_gfx803"] is False
+    library = sdk / "bin" / "rocblas" / "library"
+    library.mkdir(parents=True)
+    (library / "Kernels.so-000-gfx803.hsaco").write_text("", encoding="utf-8")
+    assert WindowsPlatform().rocm()["supports_gfx803"] is True
+
+
+def test_windows_rocm_compat_stl_accepts_compatible_env_dir(monkeypatch, tmp_path):
+    pf, sdk, _bin_dir = _make_windows_hip_sdk(tmp_path)
+    _isolate_rocm_env(monkeypatch, tmp_path, pf)
+    mstl = tmp_path / "MSSTL-14.40"
+    mstl.mkdir()
+    (mstl / "yvals_core.h").write_text(
+        "Unexpected compiler version, expected Clang 17.0.0 or newer.\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("LLAMA_PANEL_MSSTL_DIR", str(mstl))
+    monkeypatch.setattr(base, "run", _fake_windows_rocm_run(sdk))
+    info = WindowsPlatform().rocm()
+    assert info["clang_major"] == 17
+    assert info["compat_stl"] == str(mstl)
+
+
+def test_windows_rocm_compat_stl_rejects_newer_clang_requirement(monkeypatch, tmp_path):
+    pf, sdk, _bin_dir = _make_windows_hip_sdk(tmp_path)
+    _isolate_rocm_env(monkeypatch, tmp_path, pf)
+    mstl = tmp_path / "MSSTL-15.0"
+    mstl.mkdir()
+    (mstl / "yvals_core.h").write_text(
+        "Unexpected compiler version, expected Clang 20.0.0 or newer.\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("LLAMA_PANEL_MSSTL_DIR", str(mstl))
+    monkeypatch.setattr(base, "run", _fake_windows_rocm_run(sdk))
+    info = WindowsPlatform().rocm()
+    assert info["clang_major"] == 17
+    assert info["compat_stl"] == ""
+
+
 def test_windows_rocm_incomplete_sdk_without_clang_is_broken(monkeypatch, tmp_path):
     pf, sdk, bin_dir = _make_windows_hip_sdk(tmp_path, files=("hipcc.exe", "hipconfig.exe"))
     monkeypatch.setenv("ProgramFiles", str(pf))

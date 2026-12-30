@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -91,6 +92,8 @@ def _effective_generator(profile: dict, info: dict) -> str:
         generator = available[0]
     if profile.get("backend") == "cuda" and (info.get("cuda") or {}).get("installed"):
         generator = compat.pick_generator_for_cuda(generator, info)
+    if profile.get("backend") == "hip" and (info.get("tools") or {}).get("ninja", {}).get("path"):
+        generator = "Ninja"
     return generator
 
 
@@ -111,6 +114,53 @@ def _add_msvc_utf8_option(env: dict, info: dict) -> None:
     env["CL"] = f"{flags} /utf-8".strip()
 
 
+def _prepend_windows_sdk_bin(env: dict, info: dict) -> None:
+    """Clang/lld-link needs mt.exe from the Windows SDK to embed manifests.
+
+    A GUI-launched process has no Developer Command Prompt environment, so the SDK's
+    ``bin\\<version>\\x64`` directory is not on PATH.  clang itself finds headers/libs via
+    the registry, but lld-link invokes ``mt.exe`` by name and fails with "unable to find
+    mt.exe in PATH" without this.
+    """
+    if platform_key(info) != "windows":
+        return
+    roots: list[Path] = []
+    for env_name in ("WindowsSdkDir", "WindowsKitsDir"):
+        value = os.environ.get(env_name)
+        if value:
+            roots.append(Path(os.path.expandvars(value)) / "bin")
+    for env_name in ("ProgramFiles(x86)", "ProgramFiles"):
+        value = os.environ.get(env_name)
+        if value:
+            roots.append(Path(value) / "Windows Kits" / "10" / "bin")
+    candidates: list[Path] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            children = [child for child in root.iterdir() if child.is_dir()]
+        except OSError:
+            continue
+        children.sort(key=lambda path: path.name, reverse=True)
+        for child in children:
+            for arch in ("x64", "x86"):
+                candidate = child / arch
+                if (candidate / "mt.exe").is_file():
+                    candidates.append(candidate)
+                    break
+    if not candidates:
+        return
+    extra = [str(path) for path in candidates]
+    path_value = str(env.get("PATH") or "")
+    parts = path_value.split(os.pathsep) if path_value else []
+    lowered = {part.lower() for part in parts}
+    prepend = [path for path in extra if path.lower() not in lowered]
+    if prepend:
+        env["PATH"] = os.pathsep.join(prepend + parts)
+    # Make the manifest tool discoverable for tools that read the variable directly.
+    env.setdefault("WindowsSdkVerBinPath", extra[0])
+
+
 def _cached_generator(build_dir: Path) -> str:
     cache = build_dir / "CMakeCache.txt"
     try:
@@ -120,6 +170,26 @@ def _cached_generator(build_dir: Path) -> str:
     except OSError:
         return ""
     return ""
+
+
+def _cached_variable(build_dir: Path, name: str) -> str:
+    cache = build_dir / "CMakeCache.txt"
+    prefix = f"{name}:"
+    try:
+        for line in cache.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith(prefix) and "=" in line:
+                return line.split("=", 1)[1].strip()
+    except OSError:
+        return ""
+    return ""
+
+
+def _same_path(left: str, right: str) -> bool:
+    def norm(value: str) -> str:
+        text = str(value or "").strip().strip('"')
+        return text.replace("\\", "/").rstrip("/").lower()
+
+    return norm(left) == norm(right)
 
 
 def _clear_generator_cache(build_dir: Path) -> bool:
@@ -141,6 +211,12 @@ def make_profile(repo: dict, backend: str, arch: str, info: dict) -> dict:
     if backend == "cuda":
         # CUDA 13.1 (and older) cannot use VS 2026 (18.x); pick VS 2022 when both are present.
         generator = compat.pick_generator_for_cuda(generator, info)
+    elif backend == "hip" and platform_key(info) == "windows":
+        # Windows HIP builds compile .cu sources as C++ with ROCm clang++ (see
+        # ggml-hip/CMakeLists.txt); the Visual Studio generator only accepts MSVC/clang-cl,
+        # so HIP profiles need Ninja.
+        if (info.get("tools") or {}).get("ninja", {}).get("path"):
+            generator = "Ninja"
     return {
         "id": config.new_id("pf"),
         "name": f"{backend_label(backend)} {arch}".strip(),
@@ -203,6 +279,7 @@ def hip_plan(profile: dict, info: dict) -> dict:
         str(profile.get("arch") or ""),
         str(rocm.get("version") or ""),
         platform_key(info),
+        rocm=rocm,
     )
 
 
@@ -213,7 +290,277 @@ def runtime_env(profile: dict, info: dict) -> dict:
     return dict(hip_plan(profile, info).get("runtime_env") or {})
 
 
-def resolve_vars(profile: dict, info: dict) -> dict:
+# Compatibility header for ROCm < 6.3 SDKs that do not ship <hip/hip_fp8.h>. Current
+# llama.cpp only includes it in vendors/hip.h and uses the conversion helper for NVFP4
+# scales; the software E4M3 decode below is enough for gfx803 (no FP8 hardware).
+_HIP_FP8_SHIM = """#pragma once
+#ifndef LP_HIP_FP8_SHIM_H
+#define LP_HIP_FP8_SHIM_H
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime_api.h>
+#ifndef __shfl_sync
+#define __shfl_sync(mask, var, lane, width) __shfl((var), (lane), (width))
+#endif
+#ifndef __shfl_up_sync
+#define __shfl_up_sync(mask, var, delta, width) __shfl_up((var), (delta), (width))
+#endif
+#ifndef __shfl_xor_sync
+#define __shfl_xor_sync(mask, var, lane, width) __shfl_xor((var), (lane), (width))
+#endif
+#ifndef __ballot_sync
+#define __ballot_sync(mask, pred) __ballot((pred))
+#endif
+#ifndef __all_sync
+#define __all_sync(mask, pred) __all((pred))
+#endif
+#ifndef __any_sync
+#define __any_sync(mask, pred) __any((pred))
+#endif
+static inline hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event) {
+    return ::hipStreamWaitEvent(stream, event, 0);
+}
+struct __hip_fp8_e4m3 { unsigned char __x; };
+struct __hip_fp8_e5m2 { unsigned char __x; };
+typedef unsigned short __nv_fp8x2_storage_t;
+typedef int __nv_fp8_interpretation_t;
+#define __NV_E4M3 0
+#define __NV_E5M2 1
+static __device__ __forceinline__ float lp_fp8_e4m3_to_float(unsigned char b) {
+    const unsigned int sign = (b & 0x80u) ? 0x80000000u : 0u;
+    const unsigned int mag = b & 0x7Fu;
+    if (mag == 0x7Fu) {
+        return __builtin_nanf("");
+    }
+    unsigned int bits;
+    const unsigned int e = mag >> 3;
+    const unsigned int m = mag & 7u;
+    if (e == 0) {
+        if (m == 0) {
+            bits = 0;
+        } else {
+            const float f = (float) m * (1.0f / 512.0f);
+            return sign ? -f : f;
+        }
+    } else {
+        bits = ((e + 120u) << 23) | (m << 20);
+    }
+    const unsigned int u = sign | bits;
+    return *reinterpret_cast<const float *>(&u);
+}
+static __device__ __forceinline__ __half2_raw __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t x, __nv_fp8_interpretation_t) {
+    const __half2 h = __floats2half2_rn(lp_fp8_e4m3_to_float((unsigned char)(x & 0xFFu)),
+                                         lp_fp8_e4m3_to_float((unsigned char)(x >> 8)));
+    return static_cast<__half2_raw>(h);
+}
+#endif
+"""
+
+# ROCm 5.7's <hip/hip_bf16.h> defines a plain POD __hip_bfloat16 without conversion
+# operators, while current llama.cpp expects the CUDA-style class (and ROCm 5.7 already
+# ships it as hip_bfloat16 in <hip/hip_bfloat16.h>). Shadow the header so nv_bfloat16 gets
+# the class with float conversions/operators.
+_HIP_BF16_SHIM = """#pragma once
+#ifndef LP_HIP_BF16_SHIM_H
+#define LP_HIP_BF16_SHIM_H
+#include <hip/hip_runtime.h>
+#include <hip/hip_bfloat16.h>
+typedef hip_bfloat16 __hip_bfloat16;
+struct __hip_bfloat162 {
+    __hip_bfloat16 x;
+    __hip_bfloat16 y;
+};
+static __host__ __device__ __forceinline__ float __bfloat162float(__hip_bfloat16 a) {
+    return static_cast<float>(a);
+}
+static __host__ __device__ __forceinline__ __hip_bfloat16 __float2bfloat16(float f) {
+    return __hip_bfloat16(f);
+}
+static __host__ __device__ __forceinline__ float2 __bfloat1622float2(const __hip_bfloat162 a) {
+    return make_float2(static_cast<float>(a.x), static_cast<float>(a.y));
+}
+static __host__ __device__ __forceinline__ __hip_bfloat16 __low2bfloat16(const __hip_bfloat162 a) {
+    return a.x;
+}
+static __host__ __device__ __forceinline__ __hip_bfloat16 __high2bfloat16(const __hip_bfloat162 a) {
+    return a.y;
+}
+static __host__ __device__ __forceinline__ __hip_bfloat162 __float22bfloat162_rn(const float2 a) {
+    __hip_bfloat162 r;
+    r.x = __hip_bfloat16(a.x);
+    r.y = __hip_bfloat16(a.y);
+    return r;
+}
+#endif
+"""
+
+_LEGACY_HIP_VERSION_CMAKE = """set(PACKAGE_VERSION "{version}")
+set(PACKAGE_VERSION_COMPATIBLE TRUE)
+set(PACKAGE_VERSION_EXACT FALSE)
+if(PACKAGE_FIND_VERSION)
+  if(PACKAGE_FIND_VERSION VERSION_GREATER PACKAGE_VERSION)
+    set(PACKAGE_VERSION_COMPATIBLE FALSE)
+  endif()
+endif()
+"""
+
+
+def _write_text_if_changed(path: Path, text: str) -> None:
+    try:
+        if path.is_file() and path.read_text(encoding="utf-8", errors="ignore") == text:
+            return
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _launcher_python() -> str:
+    """Python executable used by the HIP compiler launcher script."""
+    exe = str(sys.executable or "")
+    if exe and Path(exe).name.lower().startswith("python"):
+        return exe
+    for name in ("python", "python3", "py"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return ""
+
+
+def _hip_legacy_assets(info: dict, required_version: str = "") -> tuple[str, str, str]:
+    """Create gfx803 compatibility headers, shadow HIP CMake package and compiler launcher.
+
+    Returns ``(include_dir, hip_dir, launcher)``.  ``include_dir`` provides the
+    ``hip/hip_fp8.h`` and ``hip/hip_bf16.h`` shims for current llama.cpp on ROCm 5.7.
+    ``hip_dir`` is a shadow CMake package whose version file reports the version required
+    by the checkout (e.g. 6.3) while including the real ROCm 5.7 HIP config, so
+    llama.cpp's version gate passes without editing the repository.  ``launcher`` is a
+    .cmd wrapper around ``hip_legacy_compile.py`` which pads kernel arguments to 16 bytes
+    to avoid the ROCm 5.7 Windows runtime crash on odd 8-byte arg slot counts.
+    """
+    base = config.cache_dir() / "hip-legacy"
+    include_dir = base / "include"
+    _write_text_if_changed(include_dir / "hip" / "hip_fp8.h", _HIP_FP8_SHIM)
+    _write_text_if_changed(include_dir / "hip" / "hip_bf16.h", _HIP_BF16_SHIM)
+
+    launcher = ""
+    script_src = DATA_DIR / "hip_legacy_compile.py"
+    python = _launcher_python()
+    if script_src.is_file() and python:
+        script_dst = base / "hip_legacy_compile.py"
+        _write_text_if_changed(script_dst, script_src.read_text(encoding="utf-8"))
+        cmd = base / "hip-compile-launcher.cmd"
+        content = f'@echo off\r\n"{python}" "{script_dst}" %*\r\n'
+        _write_text_if_changed(cmd, content)
+        launcher = str(cmd)
+
+    hip_dir = ""
+    rocm_path = str((info.get("rocm") or {}).get("path") or "")
+    if rocm_path:
+        real_config = Path(rocm_path) / "lib" / "cmake" / "hip" / "hip-config.cmake"
+        if real_config.is_file():
+            shadow = base / "cmake" / "hip"
+            version = str(required_version or "6.3")
+            if version.count(".") < 2:
+                version += ".0"
+            _write_text_if_changed(
+                shadow / "hip-config.cmake",
+                f'include("{real_config.as_posix()}")\n',
+            )
+            _write_text_if_changed(
+                shadow / "hip-config-version.cmake",
+                _LEGACY_HIP_VERSION_CMAKE.format(version=version),
+            )
+            hip_dir = str(shadow)
+    return str(include_dir), hip_dir, launcher
+
+
+def _windows_hip_variables(profile: dict, info: dict, repo_path: str = "") -> dict:
+    """Windows HIP compiler/flag adaptation (ROCm clang 17 + MSVC STL 14.5x, gfx803 legacy)."""
+    rocm = info.get("rocm") or {}
+    variables: dict = {}
+    clang = str(rocm.get("clang") or "")
+    clang_c = str(rocm.get("clang_c") or "")
+    if clang and not clang_c:
+        candidate = Path(clang).with_name("clang.exe" if clang.lower().endswith("clang++.exe") else "clang")
+        clang_c = str(candidate)
+    if clang:
+        variables["CMAKE_CXX_COMPILER"] = clang
+    if clang_c:
+        variables["CMAKE_C_COMPILER"] = clang_c
+
+    legacy = rocm_support.legacy_mode(info)
+    try:
+        clang_major = int(rocm.get("clang_major") or 0)
+    except (TypeError, ValueError):
+        clang_major = 0
+    old_clang = 0 < clang_major < 20
+    if not (legacy or old_clang):
+        return variables
+
+    # The Visual Studio generator cannot use ROCm clang++ (non-clang-cl); rescale the CPU
+    # backend to SSE4.2 because ROCm clang 17's optimizer hangs in InstCombine on the
+    # AVX2/FMA code of ggml-cpu (ops.cpp) and llama.cpp's OpenMP runtime is not shipped by
+    # the HIP SDK.
+    variables.update(
+        {
+            "GGML_NATIVE": "OFF",
+            "GGML_AVX": "OFF",
+            "GGML_AVX2": "OFF",
+            "GGML_FMA": "OFF",
+            "GGML_F16C": "OFF",
+            "GGML_BMI2": "OFF",
+            "GGML_OPENMP": "OFF",
+            "GGML_LLAMAFILE": "OFF",
+            "GGML_HIP_MMQ_MFMA": "OFF",
+            "CMAKE_CXX_FLAGS_RELEASE": "-O2 -DNDEBUG -D_DLL -D_MT -Xclang --dependent-lib=msvcrt",
+            "CMAKE_C_FLAGS_RELEASE": "-O2 -DNDEBUG -D_DLL -D_MT -Xclang --dependent-lib=msvcrt",
+            # Wuffs (vendor image decoder) assumes clang-cl exposes AVX2 intrinsics through
+            # MSVC's <intrin.h>; without -mavx2 that fails. Use its scalar fallback.
+            "CMAKE_C_FLAGS": "-DWUFFS_CONFIG__AVOID_CPU_ARCH=1",
+        }
+    )
+
+    flags: list[str] = []
+    stl_dir = str(rocm.get("compat_stl") or "").replace("\\", "/")
+    if stl_dir:
+        # C:\Tools\MSSTL-14.40 style header-only MSVC STL compatible with Clang 17; VS 2026's
+        # STL 14.5x rejects Clang < 20 and uses builtins that Clang 17 lacks.
+        flags += ["-nostdinc++", "-isystem", stl_dir]
+    else:
+        # Fallback for machines without an older STL: bypass the STL version guard and
+        # provide the two Clang 20 builtins used by MSVC STL 14.5x; disable implicit
+        # host+device constexpr so the STL's constexpr isgreater() overloads do not clash
+        # with clang's __device__ math declarations.
+        flags += [
+            "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH=1",
+            "-D__is_trivially_equality_comparable(...)=false",
+            "-D__builtin_verbose_trap(a,b)=__builtin_trap()",
+            "-Xclang",
+            "-fno-cuda-host-device-constexpr",
+            "-mfma",
+        ]
+    required = compat.hip_source_requirement(repo_path) if repo_path else ""
+    include_dir, hip_dir, launcher = _hip_legacy_assets(info, required) if legacy else ("", "", "")
+    if include_dir:
+        flags += [f"-I{include_dir.replace(chr(92), '/')}"]
+    if legacy:
+        variables["GGML_CUDA_FA"] = "OFF"
+        variables["GGML_CCACHE"] = "OFF"
+        if launcher:
+            # Pad kernel args to 16 bytes via a split device-asm/host compile launcher
+            # (works around the ROCm 5.7 Windows runtime crash on odd arg slots).
+            variables["CMAKE_CXX_COMPILER_LAUNCHER"] = launcher
+        if hip_dir and required:
+            installed = rocm_support.version_tuple(str(rocm.get("version") or ""))
+            need = compat._major_minor(required)
+            if need > installed:
+                variables["hip_DIR"] = hip_dir
+    if flags:
+        variables["CMAKE_CXX_FLAGS"] = " ".join(flags)
+    return variables
+
+
+def resolve_vars(profile: dict, info: dict, repo_path: str = "") -> dict:
     variables = {
         "CMAKE_BUILD_TYPE": "Release",
         "GGML_BUILD_TESTS": "OFF",
@@ -244,6 +591,22 @@ def resolve_vars(profile: dict, info: dict) -> dict:
         variables[key] = rendered
     if backend == "hip":
         variables["GGML_HIP_MMQ_MFMA"] = "ON" if target_arch in MFMA_ARCHS else "OFF"
+        if platform_key(info) == "windows":
+            variables.update(_windows_hip_variables(profile, info, repo_path))
+        elif rocm_support.legacy_mode(info):
+            required = compat.hip_source_requirement(repo_path) if repo_path else ""
+            _, hip_dir, _launcher = _hip_legacy_assets(info, required)
+            if hip_dir and required:
+                installed = rocm_support.version_tuple(str((info.get("rocm") or {}).get("version") or ""))
+                if compat._major_minor(required) > installed:
+                    variables["hip_DIR"] = hip_dir
+        if rocm_support.legacy_mode(info):
+            # ROCm 5.7's hip-config.cmake uses cmake_minimum_required(VERSION 3.3), which
+            # CMake 4.x rejects unless the compatibility floor is lowered explicitly.
+            cmake_version = str(((info.get("tools") or {}).get("cmake") or {}).get("version") or "")
+            match = re.search(r"(\d+)\.", cmake_version)
+            if match and int(match.group(1)) >= 4:
+                variables["CMAKE_POLICY_VERSION_MINIMUM"] = "3.5"
     elif backend == "cuda":
         # Pin CMake to the CUDA Toolkit detected by the panel: a GUI process may have a stale
         # CUDA_PATH and multi-CUDA machines often have several toolkits installed.
@@ -289,7 +652,13 @@ def preflight(profile: dict, repo: dict, info: dict) -> list[dict]:
             msvc = tools.get("msvc") or {}
             available = [str(item) for item in (msvc.get("generators") or []) if item]
             cuda_version = str((info.get("cuda") or {}).get("version") or "")
-            if generator in available and cuda_version and profile.get("backend") == "cuda":
+            if profile.get("backend") == "hip" and effective == "Ninja":
+                add(
+                    "warn",
+                    f"Windows HIP 构建将改用 Ninja 生成器（ROCm clang++ 不能配合 {generator}）",
+                    "编译时会自动切换并清理旧 CMake 缓存",
+                )
+            elif generator in available and cuda_version and profile.get("backend") == "cuda":
                 add(
                     "warn",
                     f"{generator} 与 CUDA {cuda_version} 不兼容，将改用 {effective}",
@@ -367,6 +736,27 @@ def preflight(profile: dict, repo: dict, info: dict) -> list[dict]:
         if key != "darwin":
             add("error", "Metal 后端只支持 macOS", "请改用当前系统对应的后端")
 
+    if backend == "hip":
+        rocm = info.get("rocm") or {}
+        if key == "windows" and not (tools.get("ninja") or {}).get("path"):
+            add(
+                "error",
+                "Windows HIP 构建需要 Ninja 生成器",
+                "ROCm clang++ 不能配合 Visual Studio 生成器；请安装 Ninja（例如 Strawberry Perl 自带或 winget install Ninja-build.Ninja）后重新检测",
+            )
+        if rocm_support.legacy_mode(info):
+            if not _launcher_python():
+                add(
+                    "error",
+                    "ROCm 5.7 gfx803 兼容构建需要 Python",
+                    "运行时需要 Python 执行内核参数对齐补丁（把奇数 8 字节参数槽补齐到 16 字节，避免 ROCm 5.7 Windows 运行时崩溃）",
+                )
+            add(
+                "info",
+                "已启用 ROCm 5.7 gfx803 兼容构建",
+                "使用 ROCm clang 17、兼容 STL 与 gfx803 编译参数；自动绕过 ROCm 6.3 版本门禁并修补内核参数对齐，无需切换仓库版本",
+            )
+
     disk_free = info.get("disk_free_gib", 100)
     if disk_free < 3:
         add("error", f"磁盘可用空间只有 {disk_free} GiB", "至少留 3 GiB")
@@ -443,7 +833,8 @@ def build(
     repo: dict,
     info: dict,
 ) -> None:
-    errors = [item for item in preflight(profile, repo, info) if item["level"] == "error"]
+    checks = preflight(profile, repo, info)
+    errors = [item for item in checks if item["level"] == "error"]
     if errors:
         lines = [item["text"] for item in errors]
         for item in errors:
@@ -451,6 +842,12 @@ def build(
                 lines.append(f"  → {item['hint']}")
         job.add_line("\n".join(lines))
         raise BuildError("预检未通过：" + "；".join(item["text"] for item in errors))
+    for item in checks:
+        if item["level"] == "info":
+            line = f"提示：{item['text']}"
+            if item.get("hint"):
+                line += f"（{item['hint']}）"
+            job.add_line(line)
 
     tools = info["tools"]
     cmake = tools["cmake"]["path"]
@@ -460,18 +857,35 @@ def build(
     configured_generator = str(profile.get("generator") or "")
     if generator != configured_generator:
         job.add_line(f"配置的生成器 {configured_generator} 在本机不可用，改用 {generator}")
+    variables = resolve_vars(profile, info, repo.get("path", ""))
     cached_generator = _cached_generator(build_dir)
+    switch_reason = ""
     if generator and cached_generator and cached_generator != generator:
-        if _clear_generator_cache(build_dir):
-            job.add_line(f"生成器已从 {cached_generator} 切换为 {generator}，已清理旧 CMake 缓存")
-    variables = resolve_vars(profile, info)
+        switch_reason = f"生成器已从 {cached_generator} 切换为 {generator}"
+    else:
+        for name in ("CMAKE_CXX_COMPILER", "CMAKE_C_COMPILER", "hip_DIR"):
+            if name not in variables:
+                continue
+            cached_value = _cached_variable(build_dir, name)
+            if cached_value and not _same_path(cached_value, variables[name]):
+                switch_reason = f"{name} 已变更，已清理旧 CMake 缓存"
+                break
+    if switch_reason and _clear_generator_cache(build_dir):
+        job.add_line(switch_reason)
 
     env = os.environ.copy()
     env.update({str(k): str(v) for k, v in (profile.get("env") or {}).items()})
     _add_msvc_utf8_option(env, info)
+    if profile.get("backend") == "hip":
+        _prepend_windows_sdk_bin(env, info)
     if profile.get("backend") == "hip" and info["rocm"]["path"]:
-        env.setdefault("HIP_PATH", info["rocm"]["path"])
-        env.setdefault("ROCM_PATH", info["rocm"]["path"])
+        rocm_path = str(info["rocm"]["path"])
+        env["HIP_PATH"] = rocm_path
+        env["ROCM_PATH"] = rocm_path
+        rocm_bin = str(Path(rocm_path) / "bin")
+        path_value = str(env.get("PATH") or "")
+        if rocm_bin and rocm_bin.lower() not in path_value.lower():
+            env["PATH"] = rocm_bin + os.pathsep + path_value
     # e.g. HSA_OVERRIDE_GFX_VERSION for gfx806 built as gfx803 on Linux; also needed by the
     # smoke test that runs the freshly built binary.
     plan_env = runtime_env(profile, info)
@@ -546,6 +960,8 @@ def build(
         "cmake_vars": variables,
         "runtime_env": plan_env,
     }
+    if rocm_support.legacy_mode(info):
+        meta["hip_legacy"] = True
     installs.write_manifest(dest, meta)
 
     probed = installs.probe(dest, runtime_env=plan_env)

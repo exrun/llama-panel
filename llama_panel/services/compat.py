@@ -22,6 +22,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from . import rocm_support
+
 # Visual Studio installationVersion major -> minimum CUDA Toolkit (major, minor).
 # CUDA 13.2 release notes: "Added support for new host compilers, including Microsoft Visual
 # Studio 2026"; CUDA 13.5 supports MSVC 195x (VS 2026) and 193x (VS 2022).
@@ -118,6 +120,7 @@ def hip_compat(info: dict, repo_path: str | Path) -> dict:
         "reason": "",
         "advice": "",
         "tag": "",
+        "legacy": False,
     }
     if not required or not installed:
         return result
@@ -129,6 +132,23 @@ def hip_compat(info: dict, repo_path: str | Path) -> dict:
         result["ok"] = True
         return result
     tag = hip_compatible_tag(installed)
+    if rocm_support.legacy_mode(info):
+        # gfx803 compatibility build: the builder shadows the CMake HIP package version via
+        # hip_DIR (no source edit, no repo switch) and applies ROCm 5.7 build flags instead of
+        # requiring a newer SDK.
+        result.update(
+            {
+                "ok": True,
+                "tag": tag,
+                "legacy": True,
+                "advice": (
+                    f"ROCm {installed} gfx803 兼容模式：当前 llama.cpp 要求 HIP {required}，"
+                    "构建时会自动使用兼容编译参数与 HIP 版本兼容配置绕过版本门禁，"
+                    "无需升级 ROCm，也无需切换 llama.cpp 版本。"
+                ),
+            }
+        )
+        return result
     options = [f"升级 ROCm 到 {required} 及以上"]
     if tag:
         options.append(f"或把 llama.cpp 切换到 {tag} 或更早的版本（支持 ROCm {installed}）")

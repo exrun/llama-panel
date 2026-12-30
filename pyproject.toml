@@ -41,7 +41,7 @@ version = { attr = "llama_panel.__version__" }
 include = ["llama_panel*"]
 
 [tool.setuptools.package-data]
-llama_panel = ["data/*.json", "assets/*"]
+llama_panel = ["data/*.json", "data/*.py", "assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

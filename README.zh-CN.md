@@ -10,7 +10,7 @@
 
 ## 功能
 
-- **环境检查**：启动时及「环境」页自动检测 Git、CMake、C/C++ 编译器和 GPU 工具链，并实际验证每个环境是否可用（运行 `--version`、检查 CMake Modules、`cl.exe`/MSVC 头文件、`nvcc`、`glslc`、`hipcc`）。每个组件展示安装状态——*已就绪*、*未安装*、*不完整/不可用* 或 *不适用*——以及可用性检测结果：未安装项显示下载大小与「一键安装」；不完整或不可用的安装（例如 CMake 解压中断）会标记为「不完整」并提供「清理并重装」（先清理残余文件与下载缓存再完整重装）。面板自己安装的 CMake/MinGit 可「删除」回到未安装状态；在面板外删除工具后点「重新检测」即可更新状态。ROCm / HIP SDK 会扫描所有已安装版本（含 `C:\Program Files\AMD\ROCm\<版本>`、`/opt/rocm-*`），并**按显卡 gfx 架构给出该装哪个 ROCm 版本的建议**（例如 RDNA4 RX 9000 需 ROCm 6.4+、gfx1030 在 Windows 仅支持到 HIP SDK 6.x、Polaris 不支持 ROCm 5.x+），已装版本不匹配显卡时会标记为不兼容。
+- **环境检查**：启动时及「环境」页自动检测 Git、CMake、C/C++ 编译器和 GPU 工具链，并实际验证每个环境是否可用（运行 `--version`、检查 CMake Modules、`cl.exe`/MSVC 头文件、`nvcc`、`glslc`、`hipcc`）。每个组件展示安装状态——*已就绪*、*未安装*、*不完整/不可用* 或 *不适用*——以及可用性检测结果：未安装项显示下载大小与「一键安装」；不完整或不可用的安装（例如 CMake 解压中断）会标记为「不完整」并提供「清理并重装」（先清理残余文件与下载缓存再完整重装）。面板自己安装的 CMake/MinGit 可「删除」回到未安装状态；在面板外删除工具后点「重新检测」即可更新状态。ROCm / HIP SDK 会扫描所有已安装版本（含 `C:\Program Files\AMD\ROCm\<版本>`、`/opt/rocm-*`），并**按显卡 gfx 架构给出该装哪个 ROCm 版本的建议**（例如 RDNA4 RX 9000 需 ROCm 6.4+、gfx1030 在 Windows 仅支持到 HIP SDK 6.x；Polaris 官方不支持 ROCm 5.x+，但检测到含 gfx803 内核的 ROCm 5.7 社区/定制版时会自动启用 gfx803 兼容构建），已装版本不匹配显卡时会标记为不兼容。
 - **仓库**：点击「下载官方仓库」自动浅克隆最新 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) 到 `~/llama.cpp` 并添加到面板；也可以注册已有 git 仓库。获取更新后显示领先 / 落后 / 分叉与未提交修改；支持快进、切换 tag/commit 并锁定、回滚。
 - **构建**：按硬件生成构建配置（ROCm/HIP、Vulkan、CUDA、CPU，macOS 为 Metal），一键「编译并安装」，流式日志、可取消、失败时给出诊断提示。若缺少编译工具（Git、CMake、MSVC Build Tools、CUDA Toolkit、Vulkan SDK 等），会先提示确认并自动安装，安装完成后自动继续编译。Windows 上自动使用 Visual Studio 生成器、`--config Release` 与探测到的 CUDA 架构。
 - **版本**：每次构建安装为独立版本目录（`bin/` + 动态库），也可以导入现成的二进制目录（例如下载的 Vulkan 预编译包）。
@@ -120,7 +120,7 @@ make run            # 或 make install（安装到 ~/.local）/ make uninstall
 
 后端定义在 `llama_panel/data/build_profiles.json`（标签、支持的系统、CMake 变量模板），`builder.py` 负责渲染（如 `GPU_TARGETS=${arch}`）、选择生成器（Ninja、Unix Makefiles、经 `vswhere` 探测的 Visual Studio + `-A x64`）并处理多配置产物目录（`bin/Release/`）。
 
-- **HIP**：用 `rocminfo` 探测 gfx 架构；`GGML_HIP_MMQ_MFMA` 只对 CDNA 架构（gfx908/gfx90a/gfx94x/gfx950）开启，Vega/RDNA 关闭。
+- **HIP**：用 `rocminfo` 探测 gfx 架构；`GGML_HIP_MMQ_MFMA` 只对 CDNA 架构（gfx908/gfx90a/gfx94x/gfx950）开启，Vega/RDNA 关闭。若显卡为 gfx803 且已装 ROCm 5.x SDK 的 rocBLAS 含 gfx803 内核，面板自动启用 gfx803 兼容模式，直接构建当前 llama.cpp 版本（无需切回旧 tag）：Windows 上改用 ROCm clang 17 + Ninja、兼容 MSVC STL（如 `C:\Tools\MSSTL-14.40` 或 `LLAMA_PANEL_MSSTL_DIR`）、关闭 AVX2/FMA/Flash Attention 等兼容参数，通过缓存目录中的影子 HIP CMake 包通过 ROCm 6.3 版本检查，并用编译启动器把奇数 8 字节内核参数槽补齐到 16 字节以规避 ROCm 5.7 Windows 运行时崩溃；需要 Python 在 `PATH` 中，否则预检会报错。
 - **Vulkan**：需要 `glslc`、Vulkan 头文件与 loader。
 - **CUDA**：检测到 `nvcc` 时提供；按第一块 GPU 的 compute capability 设置 `CMAKE_CUDA_ARCHITECTURES`。
 - **Metal**：macOS 上提供。

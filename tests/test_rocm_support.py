@@ -98,6 +98,71 @@ def test_rocm_advice_picks_version_by_gpu_not_fixed_57():
     assert "Vulkan" in polaris["advice"]
 
 
+def test_gfx803_legacy_uses_community_rocm_57_with_gfx803_kernels():
+    rocm = {
+        "installed": True,
+        "detected": True,
+        "version": "5.7.32000-193a0b56e",
+        "path": "C:/Program Files/AMD/ROCm/5.7",
+        "hipcc": "C:/Program Files/AMD/ROCm/5.7/bin/hipcc.bat",
+        "clang": "C:/Program Files/AMD/ROCm/5.7/bin/clang++.exe",
+        "clang_major": 17,
+        "supports_gfx803": True,
+        "compat_stl": "C:/Tools/MSSTL-14.40",
+        "error": "",
+    }
+    info = _windows_info("AMD Radeon RX 590 Series", gpu_arch="gfx803", rocm=rocm)
+    assert rocm_support.legacy_mode(info) is True
+
+    advice = rocm_support.rocm_advice(info)
+    assert advice["arch"] == "gfx803"
+    assert advice["compatible"] is True and advice["legacy"] is True
+    assert advice["level"] == "ok"
+    assert "兼容" in advice["advice"] and "gfx803" in advice["advice"]
+
+    plan = rocm_support.build_target("gfx803", rocm["version"], "windows", rocm=rocm)
+    assert plan["level"] == "ok" and plan["legacy"] is True
+    assert plan["target"] == "gfx803" and plan["compatible"] is True
+
+    entry = {e["id"]: e for e in toolchain.status(info)}["rocm"]
+    assert entry["ok"] is True and entry["state"] == "ready"
+    assert "gfx803 兼容" in entry["version"]
+    assert "兼容模式" in entry["check"]
+    assert "gfx803 兼容构建" in entry["recommendation"]
+
+
+def test_gfx803_without_community_kernels_stays_blocked():
+    info = _windows_info(
+        "AMD Radeon RX 580",
+        rocm={
+            "installed": True,
+            "detected": True,
+            "version": "5.7.32000",
+            "supports_gfx803": False,
+            "clang": "C:/ROCm/5.7/bin/clang++.exe",
+            "error": "",
+        },
+    )
+    assert rocm_support.legacy_mode(info) is False
+    advice = rocm_support.rocm_advice(info)
+    assert advice["compatible"] is False and advice["legacy"] is False
+    assert (
+        rocm_support.build_target("gfx803", "5.7.32000", "windows", rocm=info["rocm"])["level"] == "blocked"
+    )
+    entry = {e["id"]: e for e in toolchain.status(info)}["rocm"]
+    assert entry["ok"] is False and entry["state"] == "broken"
+    assert "Vulkan" in entry["recommendation"]
+
+
+def test_legacy_mode_requires_gfx803_gpu():
+    info = _windows_info(
+        "AMD Radeon RX 7900 XTX",
+        gpu_arch="gfx1100",
+        rocm={"installed": True, "version": "5.7.0", "supports_gfx803": True},
+    )
+    assert rocm_support.legacy_mode(info) is False
+
+
 def test_rocm_advice_uses_gpu_arch_when_available():
     advice = rocm_support.rocm_advice(
         _windows_info(

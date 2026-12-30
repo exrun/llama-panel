@@ -616,9 +616,13 @@ def status(info: dict | None = None) -> list[dict]:
     rocm_version = ""
     if rocm_ok:
         rocm_version = f"ROCm {rocm.get('version') or '已安装'}"
+        if advice.get("legacy"):
+            rocm_version += "（gfx803 兼容）"
     rocm_check = "可用性检测通过（hipcc / hipconfig）"
     if rocm_ok and advice.get("arch"):
         rocm_check += f"；适配 {advice['arch']}"
+        if advice.get("legacy"):
+            rocm_check += "（ROCm 5.7 gfx803 兼容模式）"
     entries.append(
         _entry(
             "rocm",

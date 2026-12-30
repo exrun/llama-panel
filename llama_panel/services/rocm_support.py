@@ -2,8 +2,10 @@
 
 ROCm releases do not support every AMD GPU equally: RDNA4 (gfx1200/gfx1201) needs ROCm 6.4+,
 RDNA2 gfx1030 was supported up to HIP SDK 6.x on Windows but dropped from the latest SDK,
-Polaris (gfx803) is not supported by ROCm 5.x+ at all. The panel therefore derives its advice
-from the detected graphics card (gfx target) instead of assuming one fixed ROCm version.
+Polaris (gfx803) is not supported by official ROCm 5.x+ releases. The panel therefore derives
+its advice from the detected graphics card (gfx target) instead of assuming one fixed ROCm
+version. A custom/community ROCm 5.7 SDK that ships gfx803 rocBLAS kernels is detected through
+``rocm["supports_gfx803"]`` and handled by the legacy compatibility build (``legacy_mode``).
 """
 
 from __future__ import annotations
@@ -97,7 +99,11 @@ GFX_SUPPORT: dict[str, dict] = {
         "family": "Polaris",
         "max_version": (3, 5),
         "windows": False,
-        "advice": "Polaris（RX 470/480/570/580/590，gfx803）不受 ROCm 5.x+ / HIP SDK 支持，请使用 Vulkan 或 CPU 后端。",
+        "advice": (
+            "Polaris（RX 470/480/570/580/590，gfx803）：官方 ROCm 5.x+ / HIP SDK 不支持；"
+            "若安装的是含 gfx803 内核的 ROCm 5.7 社区/定制版，将启用 gfx803 兼容构建，"
+            "否则请使用 Vulkan 或 CPU 后端。"
+        ),
     },
     "gfx1010": {
         "family": "RDNA1",
@@ -197,17 +203,39 @@ def override_version(arch: str) -> str:
     return ""
 
 
-def build_target(arch: str, installed_version: str = "", platform_key: str = "") -> dict:
+def _legacy_gfx803(arch: str, installed_version: str, rocm: dict | None) -> bool:
+    """Whether ``arch`` is gfx803 on a ROCm 5.x SDK that actually ships gfx803 kernels."""
+    if normalize_arch(arch) != "gfx803":
+        return False
+    rocm = rocm or {}
+    if not rocm.get("supports_gfx803"):
+        return False
+    version_text = installed_version or str(rocm.get("version") or rocm.get("hip_version") or "")
+    version = version_tuple(version_text)
+    return bool(version) and (5, 0) <= version <= (5, 7)
+
+
+def build_target(
+    arch: str,
+    installed_version: str = "",
+    platform_key: str = "",
+    rocm: dict | None = None,
+) -> dict:
     """Decide which GPU_TARGETS to build for and which runtime overrides are needed.
 
     Returns keys ``arch``, ``target`` (the gfx value passed to ``GPU_TARGETS``), ``targets``,
     ``level`` (``ok`` / ``fallback`` / ``blocked`` / ``warn``), ``family``, ``compatible``,
-    ``runtime_env``, ``note`` and ``fallback`` (True when arch was mapped to a sibling target).
+    ``runtime_env``, ``note``, ``legacy`` and ``fallback`` (True when arch was mapped to a
+    sibling target).
 
     Known architectures use themselves as target.  Unknown ones (e.g. gfx806) fall back to the
     closest supported target of the same family; on Linux the runtime is told to treat the GPU
     as that target via ``HSA_OVERRIDE_GFX_VERSION``.  Windows ignores/does not support that
     override, so the fallback there is experimental and the note says so.
+
+    ``rocm`` is the detected ROCm info dict.  When a gfx803 GPU runs a custom ROCm 5.7 SDK
+    with gfx803 kernels (``supports_gfx803``), the legacy compatibility build is allowed and
+    reported as ``level="ok"`` with ``legacy=True``.
     """
     arch = normalize_arch(arch)
     result = {
@@ -219,6 +247,7 @@ def build_target(arch: str, installed_version: str = "", platform_key: str = "")
         "compatible": None,
         "runtime_env": {},
         "note": "",
+        "legacy": False,
         "fallback": False,
     }
     if not arch:
@@ -228,6 +257,13 @@ def build_target(arch: str, installed_version: str = "", platform_key: str = "")
     spec = GFX_SUPPORT.get(arch)
     if spec is not None:
         result["family"] = str(spec.get("family", ""))
+        if _legacy_gfx803(arch, installed_version, rocm):
+            result.update({"level": "ok", "compatible": True, "legacy": True})
+            result["note"] = (
+                "ROCm 5.7 gfx803 兼容模式：检测到含 gfx803 内核的 ROCm 5.x SDK，"
+                "将使用兼容编译参数直接构建 gfx803。"
+            )
+            return result
         windows_supported = bool(spec.get("windows", True)) if windows else True
         if windows:
             min_version = spec.get("windows_min_version", spec.get("min_version"))
@@ -309,6 +345,29 @@ def version_tuple(text: str) -> tuple[int, ...]:
     return tuple(numbers[:2])
 
 
+def detected_amd_arch(info: dict) -> str:
+    """gfx target of the first AMD GPU, from the probe or the marketing name."""
+    info = info or {}
+    gpus = [gpu for gpu in (info.get("gpus") or []) if gpu.get("vendor") == "amd"]
+    for gpu in gpus:
+        candidate = normalize_arch(str(gpu.get("arch") or ""))
+        if candidate:
+            return candidate
+    for gpu in gpus:
+        inferred = infer_gfx(str(gpu.get("name") or ""))
+        if inferred:
+            return inferred
+    return ""
+
+
+def legacy_mode(info: dict) -> bool:
+    """True when the detected GPU/SDK combination uses the ROCm 5.7 gfx803 compatibility mode."""
+    info = info or {}
+    rocm = info.get("rocm") or {}
+    installed = str(rocm.get("version") or rocm.get("hip_version") or "")
+    return _legacy_gfx803(detected_amd_arch(info), installed, rocm)
+
+
 def _fmt(version: tuple[int, ...]) -> str:
     return ".".join(str(part) for part in version) if version else "?"
 
@@ -352,10 +411,27 @@ def rocm_advice(info: dict) -> dict:
         "compatible": None,
         "reason": "",
         "installed_version": installed,
+        "legacy": False,
     }
     if not arch:
         return result
     spec = GFX_SUPPORT.get(arch)
+    if spec is not None and legacy_mode(info):
+        result.update(
+            {
+                "family": str(spec.get("family") or "Polaris"),
+                "level": "ok",
+                "advice": (
+                    "检测到含 gfx803 内核的 ROCm 5.7（社区/定制版）：启用 gfx803 兼容构建"
+                    "（ROCm 5.7 + Clang 17 专属编译参数），可直接使用 HIP 后端，无需升级 ROCm。"
+                ),
+                "compatible": True,
+                "reason": "",
+                "legacy": True,
+                "build_target": arch,
+            }
+        )
+        return result
     if spec is None:
         plan = build_target(arch, installed, platform_key)
         result.update(

@@ -119,6 +119,69 @@ def cmake_resources_present(path: str) -> bool:
     return any(is_file_safe(modules / "CMakeDetermineSystem.cmake") for modules in roots)
 
 
+def _parse_clang_version(text: str) -> tuple[str, int]:
+    """Extract (dotted version, major) from clang/hipcc version output."""
+    match = re.search(r"clang version\s+(\d+)\.(\d+)(?:\.(\d+))?", text or "", re.IGNORECASE)
+    if not match:
+        return "", 0
+    version = ".".join(part for part in match.groups() if part)
+    return version, int(match.group(1))
+
+
+def _rocblas_supports_gfx803(root: Path | None) -> bool:
+    """Whether the ROCm root ships gfx803 rocBLAS kernel files."""
+    if root is None:
+        return False
+    for relative in ("bin/rocblas/library", "lib/rocblas/library", "lib64/rocblas/library"):
+        directory = root / relative
+        if not is_dir_safe(directory):
+            continue
+        for entry in _list_dir_safe(directory):
+            try:
+                if "gfx803" in entry.name.lower():
+                    return True
+            except (AttributeError, TypeError):
+                continue
+    return False
+
+
+def _msstl_compatible(directory: Path, clang_major: int) -> bool:
+    """Whether ``directory`` holds MSVC STL headers usable with this clang major."""
+    header = directory / "yvals_core.h"
+    if not is_file_safe(header):
+        return False
+    try:
+        text = header.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    match = re.search(r"expected Clang (\d+)", text)
+    if match:
+        required = int(match.group(1))
+        return clang_major == 0 or required <= clang_major
+    # Headers without a Clang requirement predate the check; only trust them with a new clang.
+    return clang_major >= 20
+
+
+def _find_compat_stl(clang_major: int) -> str:
+    """First acceptable MSVC STL header directory, or an empty string."""
+    candidates: list[Path] = []
+    env_dir = os.environ.get("LLAMA_PANEL_MSSTL_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir))
+    drive = os.environ.get("SystemDrive") or "C:"
+    try:
+        matches = glob.glob(os.path.join(f"{drive}\\", "Tools", "MSSTL-*"))
+    except (OSError, ValueError):
+        matches = []
+    found = [Path(match) for match in matches if is_dir_safe(match)]
+    found.sort(key=lambda path: version_numbers(path.name), reverse=True)
+    candidates.extend(found)
+    for candidate in candidates:
+        if is_dir_safe(candidate) and _msstl_compatible(candidate, clang_major):
+            return str(candidate)
+    return ""
+
+
 def empty_rocm() -> dict:
     return {
         "installed": False,
@@ -130,6 +193,11 @@ def empty_rocm() -> dict:
         "hipcc": "",
         "hipconfig": "",
         "clang": "",
+        "clang_version": "",
+        "clang_major": 0,
+        "clang_c": "",
+        "supports_gfx803": False,
+        "compat_stl": "",
         "kfd": False,
     }
 
@@ -443,8 +511,10 @@ class Platform:
         hip_version = ""
         hip_error = ""
         hip_ok = False
+        hip_out = ""
         if hipcc:
             rc_hip, out = run_tool_path(hipcc, ["--version"], 12)
+            hip_out = out
             match = re.search(r"HIP version:\s*(\S+)", out)
             if rc_hip == 0 and out.strip():
                 hip_ok = True
@@ -475,6 +545,23 @@ class Platform:
                 hipconfig = self._rocm_tool(root, "hipconfig")
 
         clang = self._rocm_clang(root, libdir)
+
+        clang_version, clang_major = _parse_clang_version(hip_out)
+        if not clang_version and clang:
+            _rc_clang, clang_out = run_tool_path(clang, ["--version"], 8)
+            clang_version, clang_major = _parse_clang_version(clang_out)
+
+        clang_c = ""
+        if clang:
+            suffix = self.exe_suffix()
+            if not suffix and clang.lower().endswith(".exe"):
+                suffix = ".exe"
+            c_candidate = Path(clang).parent / f"clang{suffix}"
+            if is_file_safe(c_candidate):
+                clang_c = str(c_candidate)
+
+        supports_gfx803 = _rocblas_supports_gfx803(root)
+        compat_stl = _find_compat_stl(clang_major)
 
         version = ""
         if root is not None:
@@ -526,6 +613,11 @@ class Platform:
                 "hipcc": hipcc,
                 "hipconfig": hipconfig,
                 "clang": clang,
+                "clang_version": clang_version,
+                "clang_major": clang_major,
+                "clang_c": clang_c,
+                "supports_gfx803": supports_gfx803,
+                "compat_stl": compat_stl,
             }
         )
         return info
