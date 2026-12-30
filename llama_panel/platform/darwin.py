@@ -21,16 +21,28 @@ class DarwinPlatform(PosixPlatform):
 
     # -- directories ---------------------------------------------------------
     def config_dir(self) -> Path:
-        return self._override("CONFIG") or Path.home() / "Library" / "Application Support" / "llama-panel"
+        override = self._override("CONFIG")
+        if override:
+            return override
+        return Path.home() / "Library" / "Application Support" / "llama-panel"
 
     def data_dir(self) -> Path:
-        return self._override("DATA") or Path.home() / "Library" / "Application Support" / "llama-panel"
+        override = self._override("DATA")
+        if override:
+            return override
+        return Path.home() / "Library" / "Application Support" / "llama-panel"
 
     def state_dir(self) -> Path:
-        return self._override("STATE") or Path.home() / "Library" / "Logs" / "llama-panel"
+        override = self._override("STATE")
+        if override:
+            return override
+        return Path.home() / "Library" / "Logs" / "llama-panel"
 
     def cache_dir(self) -> Path:
-        return self._override("CACHE") or Path.home() / "Library" / "Caches" / "llama-panel"
+        override = self._override("CACHE")
+        if override:
+            return override
+        return Path.home() / "Library" / "Caches" / "llama-panel"
 
     # -- environment ---------------------------------------------------------
     def lib_env_var(self) -> str:

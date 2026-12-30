@@ -74,10 +74,13 @@ def _make_cfg(tmp_path: Path):
         "model_sources",
         {"id": "ms_1", "name": "Test", "path": str(src), "enabled": True, "count": 0},
     )
+    from llama_panel.platform import current as current_platform
+
+    suffix = current_platform().exe_suffix()
     bindir = tmp_path / "install"
     bindir.mkdir()
     for name in ("llama-server", "llama-cli"):
-        target = bindir / name
+        target = bindir / (name + suffix)
         target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         target.chmod(0o755)
     cfg.insert(
@@ -235,8 +238,10 @@ def test_run_page_start_stop_restart(qapp, tmp_path):
         ),
         encoding="utf-8",
     )
+    from llama_panel.platform import current as current_platform
+
     bindir = Path(cfg.installs[0]["bindir"])
-    script = bindir / "llama-server"
+    script = bindir / ("llama-server" + current_platform().exe_suffix())
     script.write_text(
         "#!/bin/sh\n"
         'port=8080\nprev=""\n'

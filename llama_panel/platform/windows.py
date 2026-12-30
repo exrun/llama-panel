@@ -41,25 +41,32 @@ class WindowsPlatform(Platform):
         return "PATH"
 
     # -- directories ---------------------------------------------------------
+    def _local_appdata(self) -> Path:
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+
     def config_dir(self) -> Path:
-        base = self._override("CONFIG") or Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming")
-        return base / "llama-panel"
+        override = self._override("CONFIG")
+        if override:
+            return override
+        return Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming") / "llama-panel"
 
     def data_dir(self) -> Path:
-        base = self._override("DATA") or Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
-        return base / "llama-panel"
+        override = self._override("DATA")
+        if override:
+            return override
+        return self._local_appdata() / "llama-panel"
 
     def state_dir(self) -> Path:
-        base = self._override("STATE") or Path(
-            os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local"
-        )
-        return base / "llama-panel" / "state"
+        override = self._override("STATE")
+        if override:
+            return override
+        return self._local_appdata() / "llama-panel" / "state"
 
     def cache_dir(self) -> Path:
-        base = self._override("CACHE") or Path(
-            os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local"
-        )
-        return base / "llama-panel" / "cache"
+        override = self._override("CACHE")
+        if override:
+            return override
+        return self._local_appdata() / "llama-panel" / "cache"
 
     # -- processes -----------------------------------------------------------
     def popen_kwargs(self) -> dict:
