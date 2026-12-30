@@ -83,7 +83,8 @@ def test_start_health_check_and_stop(tmp_path, monkeypatch):
     monkeypatch.setenv("no_proxy", "")
     server, port, lines = make_server(tmp_path)
     assert server.start() is True
-    assert wait_for(lambda: server.state == "ready")
+    ready = wait_for(lambda: server.state == "ready")
+    assert ready, f"state={server.state} detail={server.detail!r} lines={lines[-8:]!r}"
     assert server.url == f"http://127.0.0.1:{port}"
     assert server.active is True
     assert wait_for(lambda: any("listening" in line for line in lines))

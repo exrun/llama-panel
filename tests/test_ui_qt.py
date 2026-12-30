@@ -260,7 +260,12 @@ def test_run_page_start_stop_restart(qapp, tmp_path, monkeypatch):
     try:
         preset = win.cfg.presets[0]
         win.start_server(preset)
-        assert _pump(qapp, lambda: win.server is not None and win.server.state == "ready", timeout=15)
+        ready = _pump(qapp, lambda: win.server is not None and win.server.state == "ready", timeout=15)
+        assert ready, (
+            f"state={getattr(win.server, 'state', None)} "
+            f"detail={getattr(win.server, 'detail', '')!r} "
+            f"recent={list(win.pages['run']._recent)[-8:]!r}"
+        )
         _pump(qapp, timeout=0.4)
         texts = _collect_texts(win.pages["run"].status_card)
         assert "运行中" in texts
