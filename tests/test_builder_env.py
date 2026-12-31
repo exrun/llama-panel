@@ -204,6 +204,73 @@ def test_build_env_respects_existing_vslang(tmp_path, monkeypatch):
     assert env["VSLANG"] == "1041"
 
 
+def test_build_env_windows_pins_cuda_path_and_versioned_env(tmp_path, monkeypatch):
+    monkeypatch.setattr(builder, "_windows_sdk_bin_dirs", lambda: [])
+    info = _windows_info(tmp_path)
+    root = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5"
+    info["cuda"] = {
+        "installed": True,
+        "version": "13.5",
+        "path": root,
+        "nvcc": root + r"\bin\nvcc.exe",
+        "arch": "86",
+    }
+    env = builder.build_env(
+        {"backend": "cuda", "env": {}},
+        info,
+        base_env={
+            "SystemRoot": r"C:\Windows",
+            "PATH": "",
+            "CUDA_PATH": r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8",
+            "CUDA_PATH_V12_8": r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8",
+        },
+    )
+    # MSBuild's CUDA 13.5.props reads CUDA_PATH_V13_5 (not CUDA_PATH/CUDAToolkit_ROOT);
+    # a stale versioned variable from another toolkit must not survive.
+    assert env["CUDA_PATH"] == root
+    assert env["CUDA_PATH_V13_5"] == root
+    assert "CUDA_PATH_V12_8" not in env
+    snapshot = builder.env_snapshot(env)
+    assert snapshot["CUDA_PATH_V13_5"] == root
+
+    # Without detected CUDA info, an explicit versioned variable in the base env is preserved.
+    info_without_cuda = _windows_info(tmp_path)
+    kept = builder.build_env(
+        {"backend": "cpu", "env": {}},
+        info_without_cuda,
+        base_env={"SystemRoot": r"C:\Windows", "PATH": "", "CUDA_PATH_V12_8": r"C:\CUDA\v12.8"},
+    )
+    assert kept["CUDA_PATH_V12_8"] == r"C:\CUDA\v12.8"
+
+
+def test_build_env_windows_pins_vulkan_sdk_and_keeps_sdk_vars(tmp_path, monkeypatch):
+    monkeypatch.setattr(builder, "_windows_sdk_bin_dirs", lambda: [])
+    info = _windows_info(tmp_path)
+    sdk = r"C:\VulkanSDK\1.4.370.0"
+    info["vulkan"] = {
+        "available": True,
+        "sdk": sdk,
+        "glslc": sdk + r"\Bin\glslc.exe",
+        "headers": True,
+        "loader": True,
+    }
+    env = builder.build_env(
+        {"backend": "vulkan", "env": {}},
+        info,
+        base_env={
+            "SystemRoot": r"C:\Windows",
+            "PATH": "",
+            "VULKAN_SDK": r"C:\VulkanSDK\1.3.0.0",
+            "WindowsSdkDir_10": r"C:\Program Files (x86)\Windows Kits\10",
+            "WindowsKitsDir": r"C:\Program Files (x86)\Windows Kits\10",
+        },
+    )
+    assert env["VULKAN_SDK"] == sdk
+    assert env["VK_SDK_PATH"] == sdk
+    assert env["WindowsSdkDir_10"] == r"C:\Program Files (x86)\Windows Kits\10"
+    assert env["WindowsKitsDir"] == r"C:\Program Files (x86)\Windows Kits\10"
+
+
 def test_build_env_posix_keeps_base_env_without_windows_vars(tmp_path):
     info = {
         "platform": "linux",

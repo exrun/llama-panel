@@ -754,12 +754,20 @@ class Platform:
         if nvcc:
             return nvcc
         candidates: list[str] = []
-        for env_name in ("CUDA_HOME", "CUDA_PATH"):
+        for env_name in ("CUDA_HOME", "CUDA_PATH", "CUDA_ROOT"):
             root = os.environ.get(env_name)
             if root:
                 candidates.append(str(Path(root) / "bin" / "nvcc"))
+        for name, value in sorted(os.environ.items()):
+            if name.upper().startswith("CUDA_PATH_V") and value:
+                candidates.append(str(Path(value) / "bin" / "nvcc"))
         candidates.append("/usr/local/cuda/bin/nvcc")
-        candidates.extend(sorted(glob.glob("/usr/local/cuda-*/bin/nvcc"), reverse=True))
+        versioned = sorted(
+            glob.glob("/usr/local/cuda-*/bin/nvcc"),
+            key=lambda path: version_numbers(Path(path).parent.parent.name),
+            reverse=True,
+        )
+        candidates.extend(versioned)
         for candidate in candidates:
             if is_file_safe(candidate):
                 return candidate
@@ -784,12 +792,14 @@ class Platform:
             if gpu.get("arch"):
                 arch = gpu["arch"]
                 break
+        root = Path(nvcc).parent.parent if nvcc else None
         return {
             "installed": ok,
             "detected": bool(nvcc),
             "nvcc": nvcc,
             "version": version,
             "arch": arch,
+            "path": str(root) if root is not None else "",
             "error": "" if ok else error,
         }
 

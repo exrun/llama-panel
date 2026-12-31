@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-31
+
+### Fixed
+
+- **Windows CUDA build environment across toolkits and Visual Studio versions**: `build_env()` now keeps and pins `CUDA_PATH_V<major>_<minor>` alongside `CUDA_PATH`, clears stale versioned variables from other toolkits, and records them in the build snapshot. This fixes VS generator builds failing with `The CUDA Toolkit directory '' does not exist` when MSBuild reads `CUDA_PATH_V*` (e.g. `CUDA_PATH_V13_5` for CUDA 13.5) but the value was previously filtered out of the build environment.
+- **Multiple Visual Studio installations**: `vswhere` probing now records every VC-tools instance with its installation path keyed by generator; CUDA Visual Studio-integration checks (`cuda_vs_integration`) use the path of the effective generator, avoiding false "CUDA integration missing" errors after auto-switching to an older VS (e.g. VS 2022 with CUDA 13.1).
+- **Multiple CUDA/Vulkan SDKs and broken PATH shims**: Windows CUDA probing tries all candidate nvcc installations, skips broken PATH entries, and sorts version directories numerically; Vulkan SDK discovery/pinning and PATH refresh also sort numerically and export `VULKAN_SDK`/`VK_SDK_PATH`. Linux nvcc discovery handles `CUDA_ROOT`/`CUDA_PATH_V*`, sorts `/usr/local/cuda-*` numerically, exposes the toolkit path and pins `CUDAToolkit_ROOT`.
+- **Windows SDK discovery**: `mt.exe` directory lookup now reuses registry/custom SDK roots and Windows build env keeps `WindowsSdkDir_10`/`WindowsKitsDir`/`KitsRoot10`; multi-VS and custom SDK installs no longer fall back to stale paths.
+- **Cross-platform Vulkan and Ninja setup**: Linux/macOS managed `tools/ninja` is added to PATH after one-click installation; Linux/macOS Vulkan detection honors `VULKAN_SDK`/`VK_SDK_PATH` (plus `VK_ICD_FILENAMES`/`VK_DRIVER_FILES` on Linux), and runtime path collection includes Vulkan `lib`/`lib64` and respects the target platform.
+- **Multiple AMD GPUs on Windows**: `amdgpu-arch`/`hipInfo` output now maps distinct gfx architectures to each AMD GPU instead of assigning the first architecture to all GPUs.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added
@@ -84,7 +95,8 @@ First public release, Linux (GTK4 / libadwaita).
 - Packaging: Debian package, relocatable Linux tarball, Arch `PKGBUILD`, user-level `make install`.
 - Open-source project scaffolding: MIT license, English and Chinese README, architecture and known-issues docs, issue/PR templates, CI workflow, release workflow, platform adapter layer for Linux/Windows/macOS, pytest test suite.
 
-[Unreleased]: https://github.com/exrun/llama-panel/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/exrun/llama-panel/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/exrun/llama-panel/releases/tag/v0.3.1
 [0.3.0]: https://github.com/exrun/llama-panel/releases/tag/v0.3.0
 [0.2.0]: https://github.com/exrun/llama-panel/releases/tag/v0.2.0
 [0.1.0]: https://github.com/exrun/llama-panel/releases/tag/v0.1.0

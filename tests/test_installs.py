@@ -394,3 +394,13 @@ def test_runtime_paths_for_helper_collects_backend_dirs(tmp_path):
         assert str(Path(cuda_root) / "lib64") in cuda_paths
 
     assert installs.runtime_paths_for("cpu", info) == []
+
+    linux_vulkan = installs.runtime_paths_for(
+        "vulkan", {"platform": "linux", "vulkan": {"sdk": str(tmp_path / "vksdk")}}
+    )
+    assert str(tmp_path / "vksdk" / "bin") in linux_vulkan
+    assert str(tmp_path / "vksdk" / "lib") in linux_vulkan
+    windows_vulkan = installs.runtime_paths_for(
+        "vulkan", {"platform": "windows", "vulkan": {"sdk": str(tmp_path / "vksdk")}}
+    )
+    assert windows_vulkan == [str(tmp_path / "vksdk" / "Bin")]

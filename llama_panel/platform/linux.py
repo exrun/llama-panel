@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import glob
+import os
 import re
 import shutil
 from pathlib import Path
 
-from .base import PosixPlatform, is_file_safe, run
+from .base import PosixPlatform, first_line, is_dir_safe, is_file_safe, run
 
 
 class LinuxPlatform(PosixPlatform):
@@ -154,17 +155,32 @@ class LinuxPlatform(PosixPlatform):
         return info
 
     def tools(self) -> dict:
-        self._prepend_env_path([self.managed_tools_dir() / "cmake" / "bin"])
+        managed = self.managed_tools_dir()
+        self._prepend_env_path([managed / "cmake" / "bin", managed / "ninja"])
         return super().tools()
 
     def vulkan(self) -> dict:
-        icds = sorted(
-            set(
-                glob.glob("/usr/share/vulkan/icd.d/*.json")
-                + glob.glob("/usr/local/share/vulkan/icd.d/*.json")
-                + glob.glob("/etc/vulkan/icd.d/*.json")
-            )
+        sdk_roots: list[Path] = []
+        for env_name in ("VULKAN_SDK", "VK_SDK_PATH"):
+            value = os.environ.get(env_name)
+            if value:
+                candidate = Path(os.path.expandvars(value))
+                if is_dir_safe(candidate):
+                    sdk_roots.append(candidate)
+        icd_paths = set(
+            glob.glob("/usr/share/vulkan/icd.d/*.json")
+            + glob.glob("/usr/local/share/vulkan/icd.d/*.json")
+            + glob.glob("/etc/vulkan/icd.d/*.json")
         )
+        for sdk in sdk_roots:
+            icd_paths.update(str(path) for path in (sdk / "share" / "vulkan" / "icd.d").glob("*.json"))
+        for env_name in ("VK_ICD_FILENAMES", "VK_DRIVER_FILES"):
+            value = os.environ.get(env_name)
+            if value:
+                for item in value.split(os.pathsep):
+                    if item and is_file_safe(item):
+                        icd_paths.add(item)
+        icds = sorted(path for path in icd_paths if is_file_safe(path))
         loader: list[str] = []
         for pattern in (
             "/usr/lib/x86_64-linux-gnu/libvulkan.so*",
@@ -175,16 +191,29 @@ class LinuxPlatform(PosixPlatform):
             "/usr/local/lib64/libvulkan.so*",
         ):
             loader.extend(glob.glob(pattern))
-        glslc = shutil.which("glslc") or ""
+        for sdk in sdk_roots:
+            for sub in ("lib", "lib64"):
+                loader.extend(glob.glob(str(sdk / sub / "libvulkan.so*")))
+        glslc = ""
+        for sdk in sdk_roots:
+            for candidate in (sdk / "bin" / "glslc", sdk / "bin" / "glslc.exe"):
+                if is_file_safe(candidate):
+                    glslc = str(candidate)
+                    break
+            if glslc:
+                break
+        glslc = glslc or (shutil.which("glslc") or "")
         if not glslc:
             for candidate in ("/usr/bin/glslc", "/usr/local/bin/glslc"):
                 if is_file_safe(candidate):
                     glslc = candidate
                     break
-        headers = any(
-            is_file_safe(path)
-            for path in ("/usr/include/vulkan/vulkan.h", "/usr/local/include/vulkan/vulkan.h")
-        )
+        header_paths = [
+            "/usr/include/vulkan/vulkan.h",
+            "/usr/local/include/vulkan/vulkan.h",
+        ]
+        header_paths.extend(str(sdk / "include" / "vulkan" / "vulkan.h") for sdk in sdk_roots)
+        headers = any(is_file_safe(path) for path in header_paths)
         glslc_ok = False
         glslc_error = ""
         if glslc:
@@ -192,14 +221,20 @@ class LinuxPlatform(PosixPlatform):
             lowered = out_g.lower()
             glslc_ok = rc_g == 0 and any(word in lowered for word in ("shaderc", "glslc", "glslang"))
             if not glslc_ok:
-                glslc_error = out_g.strip().splitlines()[0] if out_g.strip() else f"退出码 {rc_g}"
+                glslc_error = first_line(out_g) or f"退出码 {rc_g}"
+        sdk_used = ""
+        for sdk in sdk_roots:
+            if headers or loader or glslc:
+                sdk_used = str(sdk)
+                break
         return {
             "available": bool(icds and loader and glslc_ok and headers),
-            "detected": bool(icds or loader or glslc or headers),
+            "detected": bool(icds or loader or glslc or headers or sdk_roots),
             "icds": [Path(p).stem for p in icds],
             "loader": bool(loader),
             "headers": headers,
             "glslc": glslc,
             "glslc_ok": glslc_ok,
             "glslc_error": glslc_error,
+            "sdk": sdk_used,
         }

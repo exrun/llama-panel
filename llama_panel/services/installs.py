@@ -170,7 +170,7 @@ def runtime_paths_for(backend: str = "", info: dict | None = None) -> list[str]:
         backend = ""
     info = info or {}
     normalized = normalize_backend(backend)
-    platform_key = current_platform().key
+    platform_key = str(info.get("platform") or current_platform().key)
     paths: list[str] = []
 
     def add(value) -> None:
@@ -212,7 +212,10 @@ def runtime_paths_for(backend: str = "", info: dict | None = None) -> list[str]:
     if normalized in ("", "vulkan"):
         sdk = vulkan.get("sdk") or vulkan.get("path") or ""
         if sdk:
-            add_dirs(sdk, ("Bin",) if platform_key == "windows" else ("bin",))
+            if platform_key == "windows":
+                add_dirs(sdk, ("Bin",))
+            else:
+                add_dirs(sdk, ("bin", "lib", "lib64"))
 
     return paths
 

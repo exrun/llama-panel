@@ -61,7 +61,8 @@ class DarwinPlatform(PosixPlatform):
         return names
 
     def tools(self) -> dict:
-        self._prepend_env_path([self.managed_tools_dir() / "cmake" / "bin"])
+        managed = self.managed_tools_dir()
+        self._prepend_env_path([managed / "cmake" / "bin", managed / "ninja"])
         tools = super().tools()
         for name in ("git", "make", "cc", "c++", "clang", "clang++"):
             tools.setdefault(name, {"path": "", "version": "", "ok": False, "error": ""})
@@ -143,14 +144,36 @@ class DarwinPlatform(PosixPlatform):
         return empty_rocm()
 
     def vulkan(self) -> dict:
-        glslc = shutil.which("glslc") or ""
         prefixes = [Path("/opt/homebrew"), Path("/usr/local")]
+        sdk_roots: list[Path] = []
+        for env_name in ("VULKAN_SDK", "VK_SDK_PATH"):
+            value = os.environ.get(env_name)
+            if value:
+                candidate = Path(os.path.expandvars(value))
+                if is_dir_safe(candidate):
+                    sdk_roots.append(candidate)
+        glslc = ""
+        for sdk in sdk_roots:
+            candidate = sdk / "bin" / "glslc"
+            if candidate.is_file():
+                glslc = str(candidate)
+                break
+        if not glslc:
+            for prefix in prefixes:
+                candidate = prefix / "bin" / "glslc"
+                if candidate.is_file():
+                    glslc = str(candidate)
+                    break
+        glslc = glslc or (shutil.which("glslc") or "")
         headers = any((prefix / "include" / "vulkan" / "vulkan.h").exists() for prefix in prefixes)
+        headers = headers or any((sdk / "include" / "vulkan" / "vulkan.h").is_file() for sdk in sdk_roots)
+        loader_prefixes = prefixes + sdk_roots
         loader = any(
-            (prefix / "lib" / name).exists()
-            for prefix in prefixes
+            (prefix / sub / name).exists()
+            for prefix in loader_prefixes
+            for sub in ("lib", "lib64")
             for name in ("libvulkan.dylib", "libvulkan.1.dylib")
-        )
+        ) or any((prefix / "lib" / "libvulkan.dylib").exists() for prefix in loader_prefixes)
         glslc_ok = False
         glslc_error = ""
         if glslc:
@@ -159,13 +182,19 @@ class DarwinPlatform(PosixPlatform):
             glslc_ok = rc_g == 0 and any(word in lowered for word in ("shaderc", "glslc", "glslang"))
             if not glslc_ok:
                 glslc_error = first_line(out_g) or f"退出码 {rc_g}"
+        sdk_used = ""
+        for sdk in sdk_roots:
+            if (sdk / "include" / "vulkan" / "vulkan.h").is_file() or (sdk / "bin" / "glslc").is_file():
+                sdk_used = str(sdk)
+                break
         return {
             "available": bool(glslc_ok and headers and loader),
-            "detected": bool(glslc or headers or loader),
+            "detected": bool(glslc or headers or loader or sdk_roots),
             "icds": [],
             "loader": loader,
             "headers": headers,
             "glslc": glslc,
             "glslc_ok": glslc_ok,
             "glslc_error": glslc_error,
+            "sdk": sdk_used,
         }

@@ -163,6 +163,52 @@ def test_cuda_vs_integration_checks_build_customizations(tmp_path):
     assert unknown["checked"] is False and unknown["ok"] is None
 
 
+def test_cuda_vs_integration_uses_generator_specific_install_path(tmp_path):
+    vs18 = tmp_path / "VS18"
+    vs17 = tmp_path / "VS17"
+    custom18 = vs18 / "MSBuild" / "Microsoft" / "VC" / "v180" / "BuildCustomizations"
+    custom17 = vs17 / "MSBuild" / "Microsoft" / "VC" / "v170" / "BuildCustomizations"
+    custom18.mkdir(parents=True)
+    custom17.mkdir(parents=True)
+    (custom18 / "CUDA 13.5.props").write_text("x", encoding="utf-8")
+    (custom17 / "CUDA 13.1.props").write_text("x", encoding="utf-8")
+    info = _msvc_info(["Visual Studio 18 2026", "Visual Studio 17 2022"], "13.1", str(vs18))
+    info["tools"]["msvc"]["generator_paths"] = {
+        "Visual Studio 18 2026": str(vs18),
+        "Visual Studio 17 2022": str(vs17),
+    }
+    assert compat.cuda_vs_integration(info, "Visual Studio 17 2022", "13.1")["ok"] is True
+    missing = compat.cuda_vs_integration(info, "Visual Studio 18 2026", "13.1")
+    assert missing["checked"] is True and missing["ok"] is False
+
+
+def test_preflight_cuda_auto_switch_checks_older_vs_integration(tmp_path):
+    vs18 = tmp_path / "VS18"
+    vs17 = tmp_path / "VS17"
+    custom18 = vs18 / "MSBuild" / "Microsoft" / "VC" / "v180" / "BuildCustomizations"
+    custom17 = vs17 / "MSBuild" / "Microsoft" / "VC" / "v170" / "BuildCustomizations"
+    custom18.mkdir(parents=True)
+    custom17.mkdir(parents=True)
+    (custom18 / "CUDA 13.5.props").write_text("x", encoding="utf-8")
+    (custom17 / "CUDA 13.1.props").write_text("x", encoding="utf-8")
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    profile = {
+        "backend": "cuda",
+        "arch": "86",
+        "generator": "Visual Studio 18 2026",
+        "build_dir": str(tmp_path / "build"),
+    }
+    info = _windows_base_info(["Visual Studio 18 2026", "Visual Studio 17 2022"], cuda_version="13.1")
+    info["tools"]["msvc"]["install_path"] = str(vs18)
+    info["tools"]["msvc"]["generator_paths"] = {
+        "Visual Studio 18 2026": str(vs18),
+        "Visual Studio 17 2022": str(vs17),
+    }
+    items = builder.preflight(profile, {"path": str(repo_dir)}, info)
+    assert not [item for item in items if item["level"] == "error"]
+
+
 def test_cuda_arch_problem():
     assert compat.cuda_arch_problem("86", "13.1") == ""
     assert compat.cuda_arch_problem("86-real", "13.1") == ""

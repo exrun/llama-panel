@@ -285,6 +285,102 @@ def test_windows_probe_msvc_maps_visual_studio_versions_to_generators(monkeypatc
     assert info["generators"] == ["Visual Studio 18 2026", "Visual Studio 17 2022"]
 
 
+def test_windows_probe_msvc_records_generator_paths_for_multiple_vs(monkeypatch, tmp_path):
+    import json as json_mod
+
+    vs18 = tmp_path / "VS18"
+    vs17 = tmp_path / "VS17"
+    for install, version in ((vs18, "14.51.36231"), (vs17, "14.44.35207")):
+        cl = install / "VC" / "Tools" / "MSVC" / version / "bin" / "Hostx64" / "x64" / "cl.exe"
+        cl.parent.mkdir(parents=True)
+        cl.write_text("", encoding="utf-8")
+        (cl.parents[2] / "include").mkdir(parents=True)
+        (cl.parents[2] / "include" / "vcruntime.h").write_text("", encoding="utf-8")
+
+    def fake_run(cmd, timeout=10, env=None):
+        if cmd[0] != "vswhere.exe":
+            return 0, "Microsoft (R) C/C++ Optimizing Compiler Version 19.51.36252 for x64\n"
+        if "-format" in cmd and "json" in cmd:
+            return 0, json_mod.dumps(
+                [
+                    {
+                        "installationPath": str(vs17),
+                        "installationVersion": "17.14.37411.7",
+                    },
+                    {
+                        "installationPath": str(vs18),
+                        "installationVersion": "18.8.12021.73",
+                    },
+                ]
+            )
+        if "installationVersion" in cmd:
+            return 0, "18.8.12021.73\n17.14.37411.7\n"
+        return 0, str(vs18)
+
+    monkeypatch.setattr("llama_panel.platform.windows.run", fake_run)
+    info = WindowsPlatform()._probe_msvc("vswhere.exe")
+    assert info["generators"] == ["Visual Studio 18 2026", "Visual Studio 17 2022"]
+    assert info["generator_paths"]["Visual Studio 18 2026"] == str(vs18)
+    assert info["generator_paths"]["Visual Studio 17 2022"] == str(vs17)
+
+
+def test_windows_cuda_skips_broken_shim_and_sorts_versions_numerically(monkeypatch, tmp_path):
+    pf = tmp_path / "pf"
+    cuda_root = pf / "NVIDIA GPU Computing Toolkit" / "CUDA"
+    for version in ("v9.2", "v13.5"):
+        nvcc = cuda_root / version / "bin" / "nvcc.exe"
+        nvcc.parent.mkdir(parents=True)
+        nvcc.write_text("", encoding="utf-8")
+    broken = tmp_path / "broken" / "bin" / "nvcc.exe"
+    broken.parent.mkdir(parents=True)
+    broken.write_text("", encoding="utf-8")
+
+    monkeypatch.setenv("ProgramFiles", str(pf))
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "pf86"))
+    for name in list(os.environ):
+        if name in ("CUDA_PATH", "CUDA_HOME") or name.startswith("CUDA_PATH_V"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(
+        "llama_panel.platform.windows.shutil.which", lambda name: str(broken) if name == "nvcc" else None
+    )
+
+    def fake_run(cmd, timeout=10, env=None):
+        if Path(cmd[0]) == broken:
+            return 1, "nvcc fatal: broken install"
+        return 0, "release 13.5, V13.5.79"
+
+    monkeypatch.setattr("llama_panel.platform.windows.run", fake_run)
+    platform = WindowsPlatform()
+    monkeypatch.setattr(platform, "nvidia_gpus", lambda: [])
+    monkeypatch.setattr(platform, "_refresh_environment_path", lambda: None)
+    info = platform.cuda()
+    assert info["installed"] is True
+    assert info["version"] == "13.5"
+    assert "v13.5" in info["path"]
+    assert os.environ["CUDA_PATH"] == info["path"]
+    assert os.environ["CUDA_PATH_V13_5"] == info["path"]
+
+
+def test_windows_refresh_path_orders_cuda_versions_numerically(clean_dir_env, tmp_path, monkeypatch):
+    _set_home(monkeypatch, tmp_path)
+    clean_dir_env.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    pf = tmp_path / "pf"
+    cuda_root = pf / "NVIDIA GPU Computing Toolkit" / "CUDA"
+    bins = []
+    for version in ("v9.2", "v13.5"):
+        bin_dir = cuda_root / version / "bin"
+        bin_dir.mkdir(parents=True)
+        bins.append(bin_dir)
+    clean_dir_env.setenv("ProgramFiles", str(pf))
+    clean_dir_env.setenv("ProgramFiles(x86)", str(tmp_path / "pf86"))
+    clean_dir_env.setenv("PATH", str(tmp_path / "extra"))
+    platform = WindowsPlatform()
+    monkeypatch.setattr(platform, "_registry_path_entries", lambda: [])
+    platform._refresh_environment_path()
+    parts = os.environ["PATH"].split(os.pathsep)
+    assert parts.index(str(bins[1])) < parts.index(str(bins[0]))
+
+
 def test_windows_cuda_sets_versioned_path_for_msbuild(monkeypatch, tmp_path):
     root = tmp_path / "v13.5"
     nvcc = root / "bin" / "nvcc.exe"
@@ -695,6 +791,67 @@ def test_windows_vulkan_broken_glslc_is_detected_but_unavailable(monkeypatch, tm
     assert "glslc crashed" in info["glslc_error"]
 
 
+def test_linux_tools_prepend_managed_ninja(clean_dir_env, tmp_path, monkeypatch):
+    clean_dir_env.setenv("LLAMA_PANEL_DATA_DIR", str(tmp_path / "data"))
+    ninja_dir = LinuxPlatform().managed_tools_dir() / "ninja"
+    ninja_dir.mkdir(parents=True)
+    clean_dir_env.setenv("PATH", str(tmp_path / "usr-bin"))
+    monkeypatch.setattr(base.Platform, "tools", lambda self: {})
+    LinuxPlatform().tools()
+    parts = [os.path.normcase(part) for part in os.environ["PATH"].split(os.pathsep)]
+    assert os.path.normcase(str(ninja_dir)) in parts
+
+
+def test_darwin_tools_prepend_managed_ninja(clean_dir_env, tmp_path, monkeypatch):
+    clean_dir_env.setenv("LLAMA_PANEL_DATA_DIR", str(tmp_path / "data"))
+    ninja_dir = DarwinPlatform().managed_tools_dir() / "ninja"
+    ninja_dir.mkdir(parents=True)
+    clean_dir_env.setenv("PATH", "/usr/bin")
+    monkeypatch.setattr(base.Platform, "tools", lambda self: {})
+    DarwinPlatform().tools()
+    parts = [os.path.normcase(part) for part in os.environ["PATH"].split(os.pathsep)]
+    assert os.path.normcase(str(ninja_dir)) in parts
+
+
+def test_linux_vulkan_accepts_sdk_env_and_custom_icd(monkeypatch, tmp_path):
+    sdk = tmp_path / "vulkan-sdk"
+    (sdk / "include" / "vulkan").mkdir(parents=True)
+    (sdk / "include" / "vulkan" / "vulkan.h").write_text("", encoding="utf-8")
+    (sdk / "lib").mkdir()
+    (sdk / "lib" / "libvulkan.so").write_text("", encoding="utf-8")
+    (sdk / "bin").mkdir()
+    glslc = sdk / "bin" / "glslc"
+    glslc.write_text("", encoding="utf-8")
+    icd = tmp_path / "custom_icd.json"
+    icd.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("VULKAN_SDK", str(sdk))
+    monkeypatch.setenv("VK_ICD_FILENAMES", str(icd))
+    monkeypatch.setattr(base.shutil, "which", lambda name: None)
+    monkeypatch.setattr(
+        "llama_panel.platform.linux.run", lambda cmd, *a, **k: (0, "glslc shaderc version 2026")
+    )
+    info = LinuxPlatform().vulkan()
+    assert info["available"] is True
+    assert info["headers"] is True and info["loader"] is True
+    assert Path(info["glslc"]) == glslc
+    assert info["sdk"] == str(sdk)
+    assert "custom_icd" in info["icds"]
+
+
+def test_linux_cuda_probe_returns_toolkit_path(monkeypatch, tmp_path):
+    root = tmp_path / "cuda-12.8"
+    nvcc = root / "bin" / "nvcc"
+    nvcc.parent.mkdir(parents=True)
+    nvcc.write_text("", encoding="utf-8")
+    monkeypatch.setattr(base.shutil, "which", lambda name: str(nvcc) if name == "nvcc" else None)
+    monkeypatch.setattr(base, "run", lambda *a, **k: (0, "Cuda compilation tools, release 12.8, V12.8.93"))
+    platform = base.Platform()
+    monkeypatch.setattr(platform, "nvidia_gpus", lambda: [])
+    info = platform.cuda()
+    assert info["installed"] is True
+    assert info["path"] == str(root)
+
+
 def test_linux_cuda_broken_nvcc_is_not_installed(monkeypatch, tmp_path):
     nvcc = tmp_path / "bin" / "nvcc"
     nvcc.parent.mkdir(parents=True)
@@ -725,6 +882,21 @@ def test_windows_gpus_uses_hip_tool_for_amd_arch(monkeypatch):
     monkeypatch.setattr("llama_panel.platform.windows.run", lambda *a, **k: (0, "gfx1100\ngfx1030\n"))
     gpus = platform.gpus()
     assert gpus[0]["arch"] == "gfx1100"
+
+    # Multiple AMD GPUs receive their own architectures in order instead of sharing the first.
+    platform2 = WindowsPlatform()
+    monkeypatch.setattr(platform2, "nvidia_gpus", lambda: [])
+    monkeypatch.setattr(
+        platform2,
+        "_video_controllers",
+        lambda: [
+            {"vendor": "amd", "name": "Radeon 780M", "arch": "", "vram_gib": 0, "source": "cim"},
+            {"vendor": "amd", "name": "Radeon RX 7900 XTX", "arch": "", "vram_gib": 0, "source": "cim"},
+        ],
+    )
+    monkeypatch.setattr(platform2, "_rocm_bin_tool", lambda name: "C:/ROCm/amdgpu-arch.exe")
+    gpus2 = platform2.gpus()
+    assert [gpu["arch"] for gpu in gpus2] == ["gfx1100", "gfx1030"]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows .bat HIP SDK wrappers")

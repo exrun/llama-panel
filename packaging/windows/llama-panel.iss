@@ -2,7 +2,7 @@
 ; Build with: ISCC.exe packaging\windows\llama-panel.iss  (after running build.ps1)
 
 #define MyAppName "llama.cpp Panel"
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.3.1"
 #define MyAppPublisher "llama-panel contributors"
 #define MyAppURL "https://github.com/exrun/llama-panel"
 #define MyAppExeName "llama-panel.exe"

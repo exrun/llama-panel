@@ -285,7 +285,26 @@ def cuda_vs_integration(info: dict, generator: str, cuda_version: str) -> dict:
     major = visual_studio_major(generator)
     vc_dir = _VS_MSBUILD_DIR.get(major or 0)
     msvc = ((info.get("tools") or {}).get("msvc")) or {}
-    install_path = str(msvc.get("install_path") or "")
+    install_path = ""
+    generator_paths = msvc.get("generator_paths")
+    if isinstance(generator_paths, dict):
+        install_path = str(generator_paths.get(generator) or "")
+    if not install_path:
+        installations = msvc.get("installations")
+        if isinstance(installations, list):
+            for item in installations:
+                if isinstance(item, dict) and str(item.get("generator") or "") == generator:
+                    install_path = str(item.get("path") or "")
+                    break
+    if not install_path:
+        # Older snapshots only record the newest VS instance. Only reuse it when it actually
+        # belongs to the requested generator, otherwise an auto-switch to VS 2022 would check
+        # VS 2026's BuildCustomizations and report a false mismatch on multi-VS machines.
+        primary = str(msvc.get("generator") or "")
+        known = [str(item) for item in (msvc.get("generators") or []) if item]
+        has_mapping = isinstance(generator_paths, dict) and bool(generator_paths)
+        if not has_mapping and (not primary or primary == generator or len(known) <= 1):
+            install_path = str(msvc.get("install_path") or "")
     if not vc_dir or not install_path:
         return result
     path = Path(install_path) / "MSBuild" / "Microsoft" / "VC" / vc_dir / "BuildCustomizations"

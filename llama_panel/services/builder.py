@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 
 from ..platform import current as current_platform
-from ..platform.base import is_store_stub_path
+from ..platform.base import is_store_stub_path, version_numbers
 from . import compat, config, detect, gitrepo, installs, rocm_support, toolchain, verification
 from .tasks import Job, capture, run_command
 
@@ -128,19 +128,44 @@ def _add_msvc_utf8_option(env: dict, info: dict) -> None:
 
 
 def _windows_sdk_bin_dirs() -> list[str]:
-    """Locate Windows SDK ``bin\\<version>\\x64`` dirs that ship mt.exe (newest first)."""
+    """Locate Windows SDK ``bin\\<version>\\<arch>`` dirs that ship mt.exe (newest first)."""
     roots: list[Path] = []
-    for env_name in ("WindowsSdkDir", "WindowsKitsDir"):
+    seen: set[str] = set()
+
+    def add_root(value) -> None:
+        if not value:
+            return
+        root = Path(value)
+        try:
+            key = os.path.normcase(str(root).rstrip("\\/"))
+        except (OSError, ValueError):
+            return
+        if key not in seen:
+            seen.add(key)
+            roots.append(root)
+
+    try:
+        from ..platform.windows import windows_sdk_roots
+
+        for root in windows_sdk_roots():
+            add_root(Path(root) / "bin")
+    except Exception:  # noqa: BLE001 - fall back to env/Program Files scanning
+        pass
+    for env_name in ("WindowsSdkDir", "WindowsSdkDir_10", "WindowsKitsDir"):
         value = os.environ.get(env_name)
         if value:
-            roots.append(Path(os.path.expandvars(value)) / "bin")
+            add_root(Path(os.path.expandvars(value)) / "bin")
     for env_name in ("ProgramFiles(x86)", "ProgramFiles"):
         value = os.environ.get(env_name)
         if value:
-            roots.append(Path(value) / "Windows Kits" / "10" / "bin")
-    candidates: list[Path] = []
+            add_root(Path(value) / "Windows Kits" / "10" / "bin")
+
+    candidates: list[tuple[list[int], int, Path]] = []
     for root in roots:
-        if not root.is_dir():
+        try:
+            if not root.is_dir():
+                continue
+        except OSError:
             continue
         try:
             children = [child for child in root.iterdir() if child.is_dir()]
@@ -148,12 +173,20 @@ def _windows_sdk_bin_dirs() -> list[str]:
             continue
         children.sort(key=lambda path: path.name, reverse=True)
         for child in children:
-            for arch in ("x64", "x86"):
+            for arch_rank, arch in enumerate(("x64", "x86")):
                 candidate = child / arch
                 if (candidate / "mt.exe").is_file():
-                    candidates.append(candidate)
+                    candidates.append((version_numbers(child.name), arch_rank, candidate))
                     break
-    return [str(path) for path in candidates]
+    candidates.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+    result: list[str] = []
+    seen_paths: set[str] = set()
+    for _version, _arch_rank, path in candidates:
+        key = os.path.normcase(str(path))
+        if key not in seen_paths:
+            seen_paths.add(key)
+            result.append(str(path))
+    return result
 
 
 def _prepend_windows_sdk_bin(env: dict, info: dict) -> None:
@@ -178,6 +211,54 @@ def _prepend_windows_sdk_bin(env: dict, info: dict) -> None:
     # Make the manifest tool discoverable for tools that read the variable directly.
     if not _env_has(env, "WindowsSdkVerBinPath"):
         env["WindowsSdkVerBinPath"] = extra[0]
+
+
+def _apply_windows_cuda_env(env: dict, info: dict) -> None:
+    """Pin CUDA_PATH and CUDA_PATH_V<major>_<minor> to the detected CUDA Toolkit.
+
+    Visual Studio's CUDA build customizations (CUDA <ver>.props) derive CudaToolkitDir from
+    $(CUDA_PATH_V<major>_<minor>) (e.g. CUDA_PATH_V13_5), not CUDA_PATH or CMake's
+    CUDAToolkit_ROOT. Without the versioned variable MSBuild fails with
+    "The CUDA Toolkit directory '' does not exist" even though CMake found the toolkit.
+    """
+    if platform_key(info) != "windows":
+        return
+    cuda = info.get("cuda") or {}
+    if not isinstance(cuda, dict):
+        return
+    root = str(cuda.get("path") or "").strip().strip('"')
+    if not root:
+        nvcc = str(cuda.get("nvcc") or "").strip().strip('"')
+        if nvcc and _looks_absolute(nvcc):
+            root = str(Path(nvcc).parent.parent)
+    if not root or not _looks_absolute(root):
+        return
+    match = re.match(r"(\d+)\.(\d+)", str(cuda.get("version") or ""))
+    if not match:
+        match = re.match(r"[vV]?(\d+)\.(\d+)", Path(root).name)
+    _env_set(env, "CUDA_PATH", root, case_insensitive=True)
+    if not match:
+        return
+    versioned = f"CUDA_PATH_V{match.group(1)}_{match.group(2)}"
+    # Drop versioned entries from another toolkit so MSBuild and CMake agree on the same
+    # installation on multi-CUDA machines.
+    for key in [key for key in env if str(key).upper().startswith("CUDA_PATH_V") and key != versioned]:
+        del env[key]
+    _env_set(env, versioned, root, case_insensitive=True)
+
+
+def _apply_windows_vulkan_env(env: dict, info: dict) -> None:
+    """Pin VULKAN_SDK/VK_SDK_PATH to the SDK detected by the platform probe."""
+    if platform_key(info) != "windows":
+        return
+    vulkan = info.get("vulkan") or {}
+    if not isinstance(vulkan, dict):
+        return
+    sdk = str(vulkan.get("sdk") or "").strip().strip('"')
+    if not sdk or not _looks_absolute(sdk):
+        return
+    _env_set(env, "VULKAN_SDK", sdk, case_insensitive=True)
+    _env_set(env, "VK_SDK_PATH", sdk, case_insensitive=True)
 
 
 def _cached_generator(build_dir: Path) -> str:
@@ -403,6 +484,11 @@ def _tool_snapshot(info: dict) -> dict:
     cuda = info.get("cuda") or {}
     if isinstance(cuda, dict) and cuda:
         snapshot["cuda"] = {key: cuda.get(key, "") for key in ("version", "path", "nvcc", "arch")}
+    vulkan = info.get("vulkan") or {}
+    if isinstance(vulkan, dict) and (vulkan.get("sdk") or vulkan.get("glslc") or vulkan.get("available")):
+        snapshot["vulkan"] = {
+            key: vulkan.get(key, "") for key in ("sdk", "glslc", "headers", "loader", "available")
+        }
     return snapshot
 
 
@@ -625,9 +711,12 @@ _WINDOWS_ENV_KEEP = frozenset(
         "MSBuildSDKsPath",
         "MSBuildExtensionsPath",
         "WindowsSdkDir",
+        "WindowsSdkDir_10",
         "WindowsSdkVerBinPath",
         "WindowsSDKVersion",
         "WindowsSDKLibVersion",
+        "WindowsKitsDir",
+        "KitsRoot10",
         "UniversalCRTSdkDir",
         "UCRTVersion",
         "UCRTContentRoot",
@@ -675,6 +764,7 @@ _WINDOWS_ENV_PREFIX_KEEP = (
     "WINSDK",
     "ONECORE",
     "VCTOOLS",
+    "CUDA_PATH_V",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
@@ -716,6 +806,9 @@ _ENV_PROTECTED_KEYS = frozenset(
 _ENV_SNAPSHOT_KEYS = (
     "VSLANG",
     "CL",
+    "CUDA_PATH",
+    "VULKAN_SDK",
+    "VK_SDK_PATH",
     "HIP_PATH",
     "ROCM_PATH",
     "HSA_OVERRIDE_GFX_VERSION",
@@ -960,6 +1053,8 @@ def build_env(profile: dict, info: dict, base_env: dict | None = None) -> dict:
     _add_msvc_utf8_option(env, info)
     if is_windows:
         _prepend_windows_sdk_bin(env, info)
+        _apply_windows_cuda_env(env, info)
+        _apply_windows_vulkan_env(env, info)
 
     if profile.get("backend") == "hip":
         rocm_path = str((info.get("rocm") or {}).get("path") or "")
@@ -992,6 +1087,12 @@ def env_snapshot(env: dict) -> dict:
         value = _env_get(env, name)
         if value:
             snapshot[name] = _sanitize_env_value(name, value)
+    for key in sorted(env):
+        upper = str(key).upper()
+        if upper.startswith("CUDA_PATH_V") and upper not in snapshot:
+            value = str(env[key] or "")
+            if value:
+                snapshot[str(key)] = _sanitize_env_value(str(key), value)
     parts = _split_path_list(_env_get(env, "PATH"))
     snapshot["PATH_entries"] = len(parts)
     snapshot["PATH_head"] = parts[:8]

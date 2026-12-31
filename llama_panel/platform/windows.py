@@ -7,6 +7,7 @@ paths, process handling and hardware probes below keep the service layer portabl
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import re
 import shutil
@@ -117,14 +118,14 @@ def windows_sdk_roots() -> list[Path]:
         seen.add(key)
         roots.append(path)
 
-    for env_name in ("WindowsSdkDir", "WindowsSdkDir_10"):
+    for env_name in ("WindowsSdkDir", "WindowsSdkDir_10", "WindowsKitsDir", "KitsRoot10"):
         add(os.environ.get(env_name))
-    for value in _registry_sdk_roots():
-        add(value)
     for env_name in ("ProgramFiles(x86)", "ProgramFiles"):
         base = os.environ.get(env_name)
         if base:
             add(Path(base) / "Windows Kits" / "10")
+    for value in _registry_sdk_roots():
+        add(value)
     return roots
 
 
@@ -425,17 +426,28 @@ class WindowsPlatform(Platform):
             gpus.append({"vendor": vendor, "name": name, "arch": "", "vram_gib": 0, "source": "cim"})
         return gpus
 
-    def _amd_gfx_arch(self) -> str:
-        """Ask HIP SDK tools for the target gfx id (Windows has no rocminfo/lspci)."""
+    def _amd_gfx_arches(self) -> list[str]:
+        """Ask HIP SDK tools for all target gfx ids (Windows has no rocminfo/lspci)."""
         for name in ("amdgpu-arch", "hipInfo"):
             tool = self._rocm_bin_tool(name)
             if not tool:
                 continue
             rc, out = run([tool], 10)
-            match = re.search(r"gfx[0-9a-f]+[a-z]*", out.lower())
-            if rc == 0 and match:
-                return match.group(0)
-        return ""
+            if rc != 0:
+                continue
+            arches: list[str] = []
+            for match in re.finditer(r"gfx[0-9a-f]+[a-z]*", out.lower()):
+                value = match.group(0)
+                if value not in arches:
+                    arches.append(value)
+            if arches:
+                return arches
+        return []
+
+    def _amd_gfx_arch(self) -> str:
+        """Target gfx id of the first AMD GPU reported by HIP SDK tools."""
+        arches = self._amd_gfx_arches()
+        return arches[0] if arches else ""
 
     def gpus(self) -> list[dict]:
         nvidia = self.nvidia_gpus()
@@ -448,10 +460,10 @@ class WindowsPlatform(Platform):
             gpus.append(gpu)
         amd = [gpu for gpu in gpus if gpu.get("vendor") == "amd" and not gpu.get("arch")]
         if amd:
-            arch = self._amd_gfx_arch()
-            if arch:
-                for gpu in amd:
-                    gpu["arch"] = arch
+            arches = self._amd_gfx_arches()
+            if arches:
+                for index, gpu in enumerate(amd):
+                    gpu["arch"] = arches[index] if index < len(arches) else arches[0]
         return gpus
 
     # -- tools / environment -------------------------------------------------
@@ -505,12 +517,15 @@ class WindowsPlatform(Platform):
         ]
         cuda_root = program_files / "NVIDIA GPU Computing Toolkit" / "CUDA"
         if is_dir_safe(cuda_root):
-            for child in sorted(_list_dir_safe(cuda_root), reverse=True):
-                if child.name.startswith("v"):
-                    extra.append(child / "bin")
+            cuda_children = [child for child in _list_dir_safe(cuda_root) if child.name.startswith("v")]
+            cuda_children.sort(key=lambda path: version_numbers(path.name), reverse=True)
+            for child in cuda_children:
+                extra.append(child / "bin")
         for vulkan_root in self._vulkan_sdk_roots():
             if is_dir_safe(vulkan_root):
-                for child in sorted(_list_dir_safe(vulkan_root), reverse=True):
+                vulkan_children = [child for child in _list_dir_safe(vulkan_root) if is_dir_safe(child)]
+                vulkan_children.sort(key=lambda path: version_numbers(path.name), reverse=True)
+                for child in vulkan_children:
                     extra.append(child / "Bin")
         for rocm_root in (program_files / "AMD" / "ROCm", program_files_x86 / "AMD" / "ROCm"):
             if is_dir_safe(rocm_root):
@@ -574,6 +589,8 @@ class WindowsPlatform(Platform):
             "mt_ok": False,
             "mt_path": "",
             "complete": False,
+            "installations": [],
+            "generator_paths": {},
         }
         if not vswhere:
             return info
@@ -633,6 +650,46 @@ class WindowsPlatform(Platform):
             info["generators"] = generators
             if generators:
                 info["generator"] = generators[0]
+
+        # Record each VC-tools instance's installation path keyed by generator. Machines often
+        # have several VS versions (e.g. VS 2026 Build Tools + VS 2022); CUDA 13.1 builds switch
+        # to VS 2022, and its MSBuild integration lives under that instance, not the newest one.
+        installations: list[dict] = []
+        rc_json, out_json = run([*base_args, "-format", "json"], 25)
+        if rc_json == 0 and out_json.strip():
+            try:
+                data = json.loads(out_json.lstrip("\ufeff \r\n\t"))
+            except ValueError:
+                data = None
+            if isinstance(data, list):
+                for item in data:
+                    if not isinstance(item, dict):
+                        continue
+                    path = str(item.get("installationPath") or "").strip()
+                    version = str(item.get("installationVersion") or "").strip()
+                    match = re.match(r"\s*(\d+)", version)
+                    generator = VS_GENERATORS.get(int(match.group(1))) if match else None
+                    if path and generator and is_dir_safe(path):
+                        installations.append({"generator": generator, "path": path, "version": version})
+        installations.sort(key=lambda item: version_numbers(item.get("version", "")), reverse=True)
+        unique: list[dict] = []
+        seen_generators: set[str] = set()
+        for item in installations:
+            if item["generator"] in seen_generators:
+                continue
+            seen_generators.add(item["generator"])
+            unique.append(item)
+        info["installations"] = unique
+        info["generator_paths"] = {item["generator"]: item["path"] for item in unique}
+        generators = info.get("generators") or [item["generator"] for item in unique]
+        if not info.get("generator") and generators:
+            info["generator"] = generators[0]
+        if generators and not info.get("generators"):
+            info["generators"] = generators
+        if not info["generator_paths"] and generators and install_path:
+            # Fallback for older snapshots / mocked vswhere JSON: map the primary generator.
+            info["installations"] = [{"generator": generators[0], "path": install_path, "version": ""}]
+            info["generator_paths"] = {generators[0]: install_path}
         return info
 
     def tools(self) -> dict:
@@ -647,27 +704,60 @@ class WindowsPlatform(Platform):
         self._refresh_environment_path()
         nvcc = shutil.which("nvcc") or ""
         candidates: list[str] = []
+        seen: set[str] = set()
+
+        def add(path: str) -> None:
+            if not path:
+                return
+            key = os.path.normcase(os.path.abspath(path))
+            if key not in seen:
+                seen.add(key)
+                candidates.append(path)
+
+        add(nvcc)
         for env_name in ("CUDA_PATH", "CUDA_HOME"):
             root = os.environ.get(env_name)
             if root:
-                candidates.append(str(Path(root) / "bin" / "nvcc.exe"))
-        for name, value in os.environ.items():
-            if name.startswith("CUDA_PATH_V") and value:
-                candidates.append(str(Path(value) / "bin" / "nvcc.exe"))
+                add(str(Path(root) / "bin" / "nvcc.exe"))
+        for name, value in sorted(os.environ.items()):
+            if name.upper().startswith("CUDA_PATH_V") and value:
+                add(str(Path(value) / "bin" / "nvcc.exe"))
         program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
         cuda_root = program_files / "NVIDIA GPU Computing Toolkit" / "CUDA"
         if is_dir_safe(cuda_root):
-            for child in sorted(_list_dir_safe(cuda_root), reverse=True):
-                if child.name.startswith("v"):
-                    candidates.append(str(child / "bin" / "nvcc.exe"))
-        if not nvcc:
-            nvcc = next((candidate for candidate in candidates if is_file_safe(candidate)), "")
+            children = [child for child in _list_dir_safe(cuda_root) if child.name.startswith("v")]
+            children.sort(key=lambda path: version_numbers(path.name), reverse=True)
+            for child in children:
+                add(str(child / "bin" / "nvcc.exe"))
+
         arch = ""
         for gpu in self.nvidia_gpus():
             if gpu.get("arch"):
                 arch = gpu["arch"]
                 break
-        if not nvcc:
+
+        # Probe candidates in priority order; a broken PATH shim or leftover old toolkit must
+        # not hide a working CUDA installation elsewhere on the machine.
+        chosen = ""
+        version = ""
+        error = ""
+        ok = False
+        for candidate in candidates:
+            if not is_file_safe(candidate):
+                continue
+            if not chosen:
+                chosen = candidate
+            rc, out = run([candidate, "--version"], 10)
+            match = re.search(r"release (\d+\.\d+)", out) if rc == 0 else None
+            if rc == 0 and match:
+                chosen = candidate
+                version = match.group(1)
+                ok = True
+                error = ""
+                break
+            if not error:
+                error = first_line(out) or f"nvcc 无法运行（退出码 {rc}）"
+        if not chosen:
             return {
                 "installed": False,
                 "detected": False,
@@ -676,29 +766,26 @@ class WindowsPlatform(Platform):
                 "arch": arch,
                 "error": "",
             }
+        nvcc = chosen
         root = Path(nvcc).parent.parent
         self._prepend_env_path([Path(nvcc).parent])
-        if not os.environ.get("CUDA_PATH") or not is_dir_safe(os.environ["CUDA_PATH"]):
-            os.environ["CUDA_PATH"] = str(root)
         # MSBuild's CUDA build customizations (used by the Visual Studio generator) locate the
         # toolkit through the versioned variable (e.g. CUDA_PATH_V13_5), not CUDA_PATH. A GUI app
         # started before CUDA was installed lacks it, so provide it from the detected root.
         version_part = re.sub(r"^[vV]", "", root.name)
+        if not version_part[:1].isdigit() and version:
+            version_part = version
+        versioned = ""
         if version_part[:1].isdigit():
             versioned = "CUDA_PATH_V" + version_part.replace(".", "_")
-            if not os.environ.get(versioned) or not is_dir_safe(os.environ[versioned]):
-                os.environ[versioned] = str(root)
-        rc, out = run([nvcc, "--version"], 10)
-        version = ""
-        ok = False
-        if rc == 0:
-            match = re.search(r"release (\d+\.\d+)", out)
-            if match:
-                version = match.group(1)
-                ok = True
-        error = ""
+        for key in [key for key in os.environ if key.upper().startswith("CUDA_PATH_V")]:
+            if key != versioned:
+                del os.environ[key]
+        os.environ["CUDA_PATH"] = str(root)
+        if versioned:
+            os.environ[versioned] = str(root)
         if not ok:
-            error = first_line(out) or f"nvcc 无法运行（退出码 {rc}）"
+            error = error or "nvcc 无法运行或版本解析失败"
         return {
             "installed": ok,
             "detected": True,
@@ -747,22 +834,32 @@ class WindowsPlatform(Platform):
         self._refresh_environment_path()
         sdk_dir: Path | None = None
         env_sdk = os.environ.get("VULKAN_SDK", "")
-        if env_sdk and is_dir_safe(env_sdk):
-            sdk_dir = Path(env_sdk)
+        env_path = Path(env_sdk) if env_sdk and is_dir_safe(env_sdk) else None
+
+        def sdk_complete(path: Path) -> bool:
+            return is_file_safe(path / "Include" / "vulkan" / "vulkan.h") or is_file_safe(
+                path / "Bin" / "glslc.exe"
+            )
+
+        if env_path is not None and sdk_complete(env_path):
+            sdk_dir = env_path
         if sdk_dir is None:
             for vulkan_root in self._vulkan_sdk_roots():
                 if not is_dir_safe(vulkan_root):
                     continue
-                for child in sorted(_list_dir_safe(vulkan_root), reverse=True):
-                    if is_file_safe(child / "Include" / "vulkan" / "vulkan.h") or is_file_safe(
-                        child / "Bin" / "glslc.exe"
-                    ):
+                children = [child for child in _list_dir_safe(vulkan_root) if is_dir_safe(child)]
+                children.sort(key=lambda path: version_numbers(path.name), reverse=True)
+                for child in children:
+                    if sdk_complete(child):
                         sdk_dir = child
                         break
                 if sdk_dir is not None:
                     break
+        if sdk_dir is None and env_path is not None:
+            sdk_dir = env_path
         if sdk_dir is not None:
             os.environ["VULKAN_SDK"] = str(sdk_dir)
+            os.environ["VK_SDK_PATH"] = str(sdk_dir)
             self._prepend_env_path([sdk_dir / "Bin"])
         glslc = ""
         if sdk_dir is not None:

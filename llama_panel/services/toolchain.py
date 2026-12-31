@@ -1392,9 +1392,10 @@ def _install_linux_cuda(job, info: dict, entry: dict) -> None:
         version = _os_release().get("VERSION_ID", "").split(".")[0]
         if not version:
             raise ToolchainError("无法识别 Fedora 版本，请手动安装 CUDA Toolkit")
+        arch = "sbsa" if _arch_name() == "aarch64" else "x86_64"
         repo_url = (
             f"https://developer.download.nvidia.com/compute/cuda/repos/fedora{version}/"
-            f"x86_64/cuda-fedora{version}.repo"
+            f"{arch}/cuda-fedora{version}.repo"
         )
         rc = _run_privileged(job, ["dnf", "config-manager", "addrepo", f"--from-repofile={repo_url}"])
         if rc != 0:
