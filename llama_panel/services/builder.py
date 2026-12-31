@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ..platform import current as current_platform
 from . import compat, config, detect, gitrepo, installs, rocm_support, toolchain
-from .tasks import Job, run_command
+from .tasks import Job, capture, run_command
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
@@ -414,15 +414,64 @@ def _write_text_if_changed(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def _launcher_python() -> str:
-    """Python executable used by the HIP compiler launcher script."""
+def _python_candidates() -> list[str]:
+    """Ordered Python executables to try for the HIP compiler launcher.
+
+    On Windows a project launched from Explorer often has the user's
+    ``...\\Microsoft\\WindowsApps`` directory *before* the real Python entries in
+    PATH.  ``shutil.which("python")`` then returns the Microsoft Store app
+    execution alias, which is not an interpreter (it exits with 9009).  Scan
+    every PATH entry and let the caller verify each candidate by running it.
+    """
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def add(path: str) -> None:
+        try:
+            key = os.path.normcase(os.path.abspath(path))
+        except OSError:
+            return
+        if key in seen:
+            return
+        seen.add(key)
+        candidates.append(path)
+
     exe = str(sys.executable or "")
     if exe and Path(exe).name.lower().startswith("python"):
-        return exe
-    for name in ("python", "python3", "py"):
-        found = shutil.which(name)
-        if found:
-            return found
+        add(exe)
+
+    if os.name == "nt":
+        names = ("python.exe", "python3.exe", "py.exe")
+    else:
+        names = ("python", "python3", "py")
+    for entry in str(os.environ.get("PATH") or "").split(os.pathsep):
+        folder = entry.strip().strip('"')
+        if not folder:
+            continue
+        for name in names:
+            candidate = Path(folder) / name
+            try:
+                if candidate.is_file():
+                    add(str(candidate))
+            except OSError:
+                continue
+    return candidates
+
+
+def _python_works(exe: str) -> bool:
+    """Return True when ``exe`` is a real, runnable Python 3.10+ interpreter."""
+    rc, output = capture(
+        [exe, "-c", "import sys; print('ok' if sys.version_info >= (3, 10) else 'old')"],
+        timeout=10,
+    )
+    return rc == 0 and output.strip().splitlines()[-1:] == ["ok"]
+
+
+def _launcher_python() -> str:
+    """Python executable used by the HIP compiler launcher script."""
+    for candidate in _python_candidates():
+        if _python_works(candidate):
+            return candidate
     return ""
 
 
@@ -749,7 +798,8 @@ def preflight(profile: dict, repo: dict, info: dict) -> list[dict]:
                 add(
                     "error",
                     "ROCm 5.7 gfx803 兼容构建需要 Python",
-                    "运行时需要 Python 执行内核参数对齐补丁（把奇数 8 字节参数槽补齐到 16 字节，避免 ROCm 5.7 Windows 运行时崩溃）",
+                    "运行时需要 Python 执行内核参数对齐补丁（把奇数 8 字节参数槽补齐到 16 字节，避免 ROCm 5.7 Windows 运行时崩溃）"
+                    "；请安装真实 Python 并在 PATH 中提供可运行的 python.exe（Microsoft Store 的 WindowsApps 占位符会被跳过）",
                 )
             add(
                 "info",

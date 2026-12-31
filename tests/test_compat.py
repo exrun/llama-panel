@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from llama_panel.services import builder, compat, rocm_support, toolchain
@@ -575,6 +576,48 @@ def test_resolve_vars_legacy_gfx803_falls_back_to_stl_shim_flags(tmp_path):
     assert "-D__is_trivially_equality_comparable(...)=false" in flags
     assert "-fno-cuda-host-device-constexpr" in flags
     assert "-mfma" in flags.split()
+
+
+def test_launcher_python_skips_windowsapps_store_stub(tmp_path, monkeypatch):
+    name = "python.exe" if os.name == "nt" else "python"
+    stub_dir = tmp_path / "WindowsApps"
+    real_dir = tmp_path / "PythonReal"
+    stub_dir.mkdir()
+    real_dir.mkdir()
+    stub = stub_dir / name
+    real = real_dir / name
+    stub.write_text("", encoding="utf-8")
+    real.write_text("", encoding="utf-8")
+    fake_exe = tmp_path / ("llama-panel.exe" if os.name == "nt" else "llama-panel")
+    monkeypatch.setattr(builder.sys, "executable", str(fake_exe))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(stub_dir), str(real_dir)]))
+    tried: list[Path] = []
+
+    def fake_works(path: str) -> bool:
+        tried.append(Path(path))
+        return Path(path) == real
+
+    monkeypatch.setattr(builder, "_python_works", fake_works)
+    assert builder._launcher_python() == str(real)
+    assert tried == [stub, real]
+
+
+def test_launcher_python_returns_empty_when_only_store_stub(tmp_path, monkeypatch):
+    name = "python.exe" if os.name == "nt" else "python"
+    stub_dir = tmp_path / "WindowsApps"
+    stub_dir.mkdir()
+    (stub_dir / name).write_text("", encoding="utf-8")
+    monkeypatch.setattr(builder.sys, "executable", str(tmp_path / "llama-panel.exe"))
+    monkeypatch.setenv("PATH", str(stub_dir))
+    monkeypatch.setattr(builder, "_python_works", lambda path: False)
+    assert builder._launcher_python() == ""
+
+
+def test_python_works_accepts_real_interpreter():
+    import sys
+
+    if Path(sys.executable).name.lower().startswith("python"):
+        assert builder._python_works(sys.executable)
 
 
 def test_prepend_windows_sdk_bin_adds_mt_tool_dir(tmp_path, monkeypatch):
