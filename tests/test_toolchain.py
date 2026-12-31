@@ -75,6 +75,255 @@ def test_missing_for_profile_requires_backend_toolchain():
     assert [entry["id"] for entry in hip_missing] == ["rocm"]
 
 
+def _windows_info(**overrides) -> dict:
+    info = {
+        "platform": "windows",
+        "gpus": [],
+        "rocm": {},
+        "cuda": {},
+        "vulkan": {},
+        "tools": {
+            "git": {"path": "C:/git.exe", "version": "git version 2.43", "ok": True, "error": ""},
+            "cmake": {"path": "C:/cmake.exe", "version": "cmake version 4.5.2", "ok": True, "error": ""},
+            "msvc": {"path": "C:/cl.exe", "version": "19.51", "ok": True, "error": ""},
+        },
+        "disk_free_gib": 50,
+    }
+    info.update(overrides)
+    return info
+
+
+def test_ninja_status_ready_missing_broken_and_installable():
+    entries = {entry["id"]: entry for entry in toolchain.status(_windows_info())}
+    ninja = entries["ninja"]
+    assert ninja["label"] == "Ninja"
+    assert ninja["required"] is False
+    assert ninja["applicable"] is True
+    assert ninja["ok"] is False and ninja["state"] == "missing"
+    assert ninja["installable"] is True and ninja["admin"] is False
+
+    ready_info = _windows_info(
+        tools={
+            **_windows_info()["tools"],
+            "ninja": {"path": "C:/tools/ninja.exe", "version": "1.12.1", "ok": True, "error": ""},
+        }
+    )
+    ready = {entry["id"]: entry for entry in toolchain.status(ready_info)}["ninja"]
+    assert ready["ok"] is True and ready["state"] == "ready"
+    assert "1.12.1" in ready["detail"]
+    assert "ninja --version" in ready["check"]
+
+    broken_info = _windows_info(
+        tools={
+            **_windows_info()["tools"],
+            "ninja": {"path": "C:/tools/ninja.exe", "version": "", "ok": False, "error": "退出码 9009"},
+        }
+    )
+    broken = {entry["id"]: entry for entry in toolchain.status(broken_info)}["ninja"]
+    assert broken["ok"] is False and broken["state"] == "broken"
+    assert broken["installable"] is True
+    assert "9009" in broken["detail"]
+    assert any("9009" in problem for problem in broken["problems"])
+
+    linux_absent = {entry["id"]: entry for entry in toolchain.status(_linux_info())}["ninja"]
+    assert linux_absent["applicable"] is False
+    assert linux_absent["state"] == "unavailable"
+
+    linux_ready_info = _linux_info(
+        tools={"ninja": {"path": "/usr/bin/ninja", "version": "1.11.1", "ok": True, "error": ""}}
+    )
+    linux_ready = {entry["id"]: entry for entry in toolchain.status(linux_ready_info)}["ninja"]
+    assert linux_ready["applicable"] is True
+    assert linux_ready["ok"] is True and linux_ready["state"] == "ready"
+
+
+def test_missing_for_profile_windows_hip_requires_ninja():
+    rocm_ready = {
+        "installed": True,
+        "detected": True,
+        "version": "6.3.0",
+        "path": "C:/AMD/ROCm/6.3",
+        "hipcc": "C:/AMD/ROCm/6.3/bin/hipcc.exe",
+        "clang": "C:/AMD/ROCm/6.3/bin/clang++.exe",
+        "error": "",
+    }
+    info = _windows_info(rocm=rocm_ready)
+    assert [entry["id"] for entry in toolchain.missing_for_profile({"backend": "hip"}, info)] == ["ninja"]
+    # Ninja is only required for Windows HIP; CPU profiles stay clean.
+    assert toolchain.missing_for_profile({"backend": "cpu"}, info) == []
+
+    # Once Ninja is available no external cl.exe on PATH is needed for the toolchain check.
+    info["tools"]["ninja"] = {"path": "C:/tools/ninja.exe", "version": "1.12.1", "ok": True, "error": ""}
+    assert toolchain.missing_for_profile({"backend": "hip"}, info) == []
+
+    info_no_rocm = _windows_info(rocm={})
+    assert [entry["id"] for entry in toolchain.missing_for_profile({"backend": "hip"}, info_no_rocm)] == [
+        "rocm",
+        "ninja",
+    ]
+
+
+def test_install_ninja_portable_zip_verifies_digest_and_rejects_bad_archives(monkeypatch, tmp_path):
+    from llama_panel.platform import current as current_platform
+
+    archive = tmp_path / "ninja-win.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("ninja.exe", "fake ninja binary")
+    payload = archive.read_bytes()
+    digest = toolchain.hashlib.sha256(payload).hexdigest()
+    asset = {
+        "name": "ninja-win.zip",
+        "url": "https://example.invalid/ninja-win.zip",
+        "size": len(payload),
+        "digest": f"sha256:{digest}",
+    }
+    monkeypatch.setattr(
+        toolchain,
+        "_github_assets",
+        lambda repo, job=None: ("v1.13.2", [dict(asset)]),
+    )
+
+    def fake_download(job, url, dest, label, expected_size=0, progress_range=None):
+        dest.write_bytes(payload)
+
+    monkeypatch.setattr(toolchain, "_download_file", fake_download)
+    job = Job("toolchain", "test")
+    toolchain._install_ninja(job, {"platform": "windows"}, {"id": "ninja"})
+    dest = current_platform().managed_tools_dir() / "ninja" / "ninja.exe"
+    assert dest.is_file()
+    assert any("SHA256 校验通过" in line for line in job.log)
+    assert any("解压 Ninja" in line for line in job.log)
+
+    # Digest mismatch is rejected.
+    bad_asset = dict(asset, digest="sha256:" + "0" * 64)
+    monkeypatch.setattr(
+        toolchain,
+        "_github_assets",
+        lambda repo, job=None: ("v1.13.2", [bad_asset]),
+    )
+    job_bad = Job("toolchain", "test")
+    with pytest.raises(toolchain.ToolchainError):
+        toolchain._install_ninja(job_bad, {"platform": "windows"}, {"id": "ninja"})
+
+    # A zip whose contents are corrupt/invalid is reported as an extraction error.
+    invalid = b"not a zip"
+    invalid_asset = {
+        "name": "ninja-win.zip",
+        "url": "https://example.invalid/ninja-win.zip",
+        "size": len(invalid),
+        "digest": "sha256:" + toolchain.hashlib.sha256(invalid).hexdigest(),
+    }
+    monkeypatch.setattr(
+        toolchain,
+        "_github_assets",
+        lambda repo, job=None: ("v1.13.2", [invalid_asset]),
+    )
+    monkeypatch.setattr(
+        toolchain,
+        "_download_file",
+        lambda job, url, dest, label, expected_size=0, progress_range=None: dest.write_bytes(invalid),
+    )
+    job_invalid = Job("toolchain", "test")
+    with pytest.raises(toolchain.ToolchainError) as excinfo:
+        toolchain._install_ninja(job_invalid, {"platform": "windows"}, {"id": "ninja"})
+    assert "解压" in str(excinfo.value)
+
+
+def test_install_components_dispatches_ninja(monkeypatch):
+    called = []
+    monkeypatch.setattr(toolchain, "_install_ninja", lambda job, info, entry: called.append(entry["id"]))
+    job = Job("toolchain", "test")
+    toolchain.install_components(job, [{"id": "ninja", "label": "Ninja"}], _linux_info())
+    assert called == ["ninja"]
+
+
+def test_ninja_managed_paths_and_cleanup(monkeypatch):
+    from llama_panel.platform import current as current_platform
+
+    platform = current_platform()
+    managed = platform.managed_tools_dir() / "ninja"
+    managed.mkdir(parents=True, exist_ok=True)
+    (managed / "ninja.exe").write_text("x", encoding="utf-8")
+    downloads = platform.cache_dir() / "downloads"
+    downloads.mkdir(parents=True, exist_ok=True)
+    cached = downloads / "ninja-win.zip"
+    cached.write_text("x", encoding="utf-8")
+
+    assert toolchain.managed_component_paths("ninja") == [managed, managed.parent / ".ninja.extract"]
+    removed = toolchain.cleanup_component("ninja", Job("toolchain", "test"), _linux_info())
+    assert not managed.exists()
+    assert not cached.exists()
+    assert any("ninja-win.zip" in item for item in removed)
+
+
+def test_cuda_incompatible_state_is_not_ready():
+    info = _windows_info(
+        gpus=[{"vendor": "nvidia", "name": "GeForce RTX 3060", "arch": "86"}],
+        cuda={
+            "installed": True,
+            "detected": True,
+            "version": "13.1",
+            "arch": "86",
+            "nvcc": "C:/CUDA/v13.1/bin/nvcc.exe",
+            "path": "C:/CUDA/v13.1",
+            "error": "",
+        },
+    )
+    info["tools"]["msvc"] = {
+        "path": "C:/cl.exe",
+        "version": "19.51",
+        "ok": True,
+        "install_path": "",
+        "generator": "Visual Studio 18 2026",
+        "generators": ["Visual Studio 18 2026"],
+    }
+    cuda = {entry["id"]: entry for entry in toolchain.status(info)}["cuda"]
+    assert cuda["state"] == "incompatible"
+    assert cuda["incompatible"] is True and cuda["broken"] is False
+    assert cuda["ok"] is False
+    assert "兼容性检测未通过" in cuda["check"]
+    assert "13.2" in cuda["check"] and "13.2" in cuda["recommendation"]
+    assert "13.2" in cuda["fix_action"]
+    assert "不兼容" in cuda["detail"]
+    assert cuda["path"] and cuda["version"]
+    assert [entry["id"] for entry in toolchain.missing_for_profile({"backend": "cuda"}, info)] == ["cuda"]
+
+    # With a compatible fallback generator installed CUDA remains ready and suggests it.
+    info["tools"]["msvc"]["generators"] = ["Visual Studio 18 2026", "Visual Studio 17 2022"]
+    compatible = {entry["id"]: entry for entry in toolchain.status(info)}["cuda"]
+    assert compatible["ok"] is True and compatible["state"] == "ready"
+    assert compatible["incompatible"] is False
+    assert "17 2022" in compatible["recommendation"]
+
+
+def test_rocm_incompatible_state_keeps_recommendation():
+    info = _windows_info(
+        gpus=[{"vendor": "amd", "name": "AMD Radeon RX 9070 XT", "arch": "gfx1201"}],
+        rocm={
+            "installed": True,
+            "detected": True,
+            "version": "5.7.0",
+            "path": "C:/AMD/ROCm/5.7",
+            "hipcc": "C:/AMD/ROCm/5.7/bin/hipcc.bat",
+            "clang": "C:/AMD/ROCm/5.7/bin/clang++.exe",
+            "error": "",
+        },
+    )
+    rocm = {entry["id"]: entry for entry in toolchain.status(info)}["rocm"]
+    assert rocm["state"] == "incompatible"
+    assert rocm["incompatible"] is True and rocm["broken"] is False
+    assert rocm["ok"] is False
+    assert "6.4" in rocm["recommendation"]
+    assert rocm["fix_action"] == rocm["recommendation"]
+    assert "兼容性检测未通过" in rocm["check"]
+    assert rocm["problems"] and "6.4" in rocm["problems"][0]
+    assert "5.7" in rocm["detail"]
+    assert [entry["id"] for entry in toolchain.missing_for_profile({"backend": "hip"}, info)] == [
+        "rocm",
+        "ninja",
+    ]
+
+
 def test_windows_status_reports_msvc_and_cuda(monkeypatch, tmp_path):
     monkeypatch.setattr(toolchain, "_winget_path", lambda: "C:/winget.exe")
     info = {
@@ -660,3 +909,201 @@ def test_rocm_ready_and_broken_status_states():
     assert "clang++" in entry["detail"]
     assert entry["check"] == "可用性检测未通过"
     assert entry["missing_detail"] == "未找到 ROCm clang++ 编译器（HIP SDK 不完整）"
+
+
+def test_windows_compiler_broken_when_msvc_sdk_or_link_missing():
+    info = _windows_info()
+    info["tools"] = {
+        **info["tools"],
+        "msvc": {
+            "path": "C:/VS/cl.exe",
+            "version": "19.44",
+            "install_path": "C:/VS",
+            "ok": True,
+            "sdk_ok": False,
+            "sdk_missing": ["Lib\\10.0.26100.0\\um\\x64\\kernel32.lib"],
+            "link_ok": True,
+            "mt_ok": True,
+        },
+    }
+    compiler = {e["id"]: e for e in toolchain.status(info)}["compiler"]
+    assert compiler["ok"] is False
+    assert compiler["state"] == "broken"
+    assert "kernel32.lib" in compiler["detail"]
+    assert "Windows SDK" in compiler["detail"]
+    assert any("kernel32.lib" in problem for problem in compiler["problems"])
+    assert [e["id"] for e in toolchain.missing_for_profile({"backend": "cpu"}, info)] == ["compiler"]
+
+    info["tools"]["msvc"] = {
+        "path": "C:/VS/cl.exe",
+        "version": "19.44",
+        "install_path": "C:/VS",
+        "ok": True,
+        "sdk_ok": True,
+        "sdk_missing": [],
+        "link_ok": False,
+        "mt_ok": True,
+    }
+    no_link = {e["id"]: e for e in toolchain.status(info)}["compiler"]
+    assert no_link["state"] == "broken"
+    assert "link.exe" in no_link["detail"]
+
+    # Fixtures without the new probe fields remain ready (legacy snapshots/mocks).
+    legacy = _windows_info()
+    assert {e["id"]: e for e in toolchain.status(legacy)}["compiler"]["ok"] is True
+
+
+def test_rocm_status_surfaces_msvc_stl_fallback_and_path():
+    base_rocm = {
+        "installed": True,
+        "detected": True,
+        "version": "5.7.0",
+        "path": "C:/AMD/ROCm/5.7",
+        "hipcc": "C:/AMD/ROCm/5.7/bin/hipcc.bat",
+        "clang": "C:/AMD/ROCm/5.7/bin/clang++.exe",
+        "clang_major": 17,
+        "supports_gfx803": True,
+        "compat_stl": "",
+        "error": "",
+    }
+    info = _windows_info(
+        gpus=[{"vendor": "amd", "name": "AMD Radeon RX 580", "arch": "gfx803"}],
+        rocm=dict(base_rocm),
+    )
+    entry = {e["id"]: e for e in toolchain.status(info)}["rocm"]
+    assert entry["ok"] is True and entry["state"] == "ready"
+    assert "Clang 17" in entry["check"]
+    assert "gfx803" in entry["check"]
+    assert "shim" in entry["check"]
+    assert "MSSTL-14.40" in entry["check"]
+    assert "MSSTL-14.40" in entry["recommendation"]
+    assert entry["problems"] == []
+
+    with_stl = dict(base_rocm, compat_stl="C:/Tools/MSSTL-14.40")
+    info_with = _windows_info(
+        gpus=[{"vendor": "amd", "name": "AMD Radeon RX 580", "arch": "gfx803"}],
+        rocm=with_stl,
+    )
+    entry_with = {e["id"]: e for e in toolchain.status(info_with)}["rocm"]
+    assert entry_with["ok"] is True and entry_with["state"] == "ready"
+    assert "C:/Tools/MSSTL-14.40" in entry_with["check"]
+    assert "shim" not in entry_with["check"]
+
+    incompatible = _windows_info(
+        gpus=[{"vendor": "amd", "name": "AMD Radeon RX 9070 XT", "arch": "gfx1201"}],
+        rocm=dict(base_rocm, clang_major=17, compat_stl=""),
+    )
+    incompatible_entry = {e["id"]: e for e in toolchain.status(incompatible)}["rocm"]
+    assert incompatible_entry["state"] == "incompatible"
+    assert incompatible_entry["incompatible"] is True
+    assert "兼容性检测未通过" in incompatible_entry["check"]
+    assert "Clang 17" in incompatible_entry["check"]
+
+
+def test_linux_vulkan_status_requires_icds_and_matches_probe():
+    tools = {
+        "git": _tool("/usr/bin/git", "git version 2.43"),
+        "cmake": _tool("/usr/bin/cmake", "cmake version 4.5.2"),
+        "gcc": _tool("/usr/bin/gcc", "gcc 13"),
+        "g++": _tool("/usr/bin/g++", "g++ 13"),
+        "make": _tool("/usr/bin/make", "make 4.4"),
+    }
+    vulkan = {
+        "available": True,
+        "detected": True,
+        "icds": ["radeon_icd.x86_64"],
+        "loader": True,
+        "headers": True,
+        "glslc": "/usr/bin/glslc",
+        "glslc_ok": True,
+        "glslc_error": "",
+    }
+    entry = {e["id"]: e for e in toolchain.status(_linux_info(vulkan=dict(vulkan), tools=tools))}["vulkan"]
+    assert entry["ok"] is True and entry["state"] == "ready"
+    assert "ICD" in entry["check"] and "radeon_icd.x86_64" in entry["check"]
+
+    no_icd = dict(vulkan, available=False, icds=[])
+    entry_no_icd = {e["id"]: e for e in toolchain.status(_linux_info(vulkan=no_icd, tools=tools))}["vulkan"]
+    assert entry_no_icd["ok"] is False
+    assert entry_no_icd["state"] == "broken"
+    assert any("ICD" in item for item in entry_no_icd["problems"])
+    assert "ICD" in entry_no_icd["detail"]
+
+    # A probe that explicitly reports unavailable stays not-ok even if the other fields exist.
+    unavailable = dict(vulkan, available=False)
+    entry_unavailable = {e["id"]: e for e in toolchain.status(_linux_info(vulkan=unavailable, tools=tools))}[
+        "vulkan"
+    ]
+    assert entry_unavailable["ok"] is False
+
+
+def test_detect_disk_info_reports_home_system_and_cwd(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from llama_panel.services import detect
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("SystemDrive", "Z:")
+
+    def fake_usage(path):
+        return SimpleNamespace(free=int(42 * 1024**3) if Path(path) == home else int(7 * 1024**3))
+
+    monkeypatch.setattr(detect.shutil, "disk_usage", fake_usage)
+    assert detect.disk_free_for(home) == 42.0
+    entries = detect.disk_paths()
+    kinds = [item["kind"] for item in entries]
+    assert kinds[0] == "home" and "system" in kinds and "cwd" in kinds
+    assert entries[0]["free_gib"] == 42.0
+    assert all(item["free_gib"] >= 0 for item in entries)
+    disk = detect.disk_info()
+    assert disk["home"]["free_gib"] == 42.0
+    assert disk["paths"] == entries
+
+    lines = detect.summary_lines(
+        {
+            "platform": "windows",
+            "cpu": {},
+            "gpus": [],
+            "rocm": {},
+            "cuda": {},
+            "vulkan": {},
+            "disk_paths": entries,
+            "disk_free_gib": 42.0,
+        }
+    )
+    assert any("用户目录" in line and "42.0 GiB" in line for line in lines)
+    assert any("当前目录" in line for line in lines)
+
+    class FakePlatform:
+        key = "linux"
+
+        def cpu(self):
+            return {}
+
+        def gpus(self):
+            return []
+
+        def rocm(self):
+            return {}
+
+        def cuda(self):
+            return {}
+
+        def vulkan(self):
+            return {}
+
+        def tools(self):
+            return {}
+
+    monkeypatch.setattr(detect, "current_platform", lambda: FakePlatform())
+    monkeypatch.setattr(detect, "_CACHE", {"at": 0.0, "info": None})
+    info = detect.detect(force=True)
+    assert info["disk_free_gib"] == 42.0
+    assert info["disk"]["home"]["free_gib"] == 42.0
+    assert [item["kind"] for item in info["disk_paths"]][0] == "home"
+
+    monkeypatch.setattr(detect.shutil, "disk_usage", lambda path: (_ for _ in ()).throw(OSError("gone")))
+    assert detect.disk_free_for(tmp_path) == 0.0

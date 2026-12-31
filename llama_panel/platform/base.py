@@ -100,6 +100,43 @@ def version_numbers(text: str) -> list[int]:
     return [int(part) for part in re.findall(r"\d+", str(text or ""))]
 
 
+def is_store_stub_path(path) -> bool:
+    """Whether ``path`` is inside the Microsoft Store alias directory (WindowsApps).
+
+    Store aliases (``python.exe``, ``python3.exe``, ...) are reparse points that either launch
+    the Store or exit with code 9009 when the app is missing. They must not be treated as real
+    CLI tools or executed while probing.
+    """
+    if not path:
+        return False
+    text = os.path.normcase(str(path).replace("/", "\\")).rstrip("\\")
+    return text.endswith("\\microsoft\\windowsapps") or "\\microsoft\\windowsapps\\" in text
+
+
+def which_all(name: str, path: str | None = None) -> list[str]:
+    """Return every executable named ``name`` along PATH (or ``path``), in PATH order."""
+    search = os.environ.get("PATH", "") if path is None else path
+    results: list[str] = []
+    seen: set[str] = set()
+    for directory in search.split(os.pathsep):
+        directory = directory.strip().strip('"')
+        if not directory:
+            continue
+        try:
+            found = shutil.which(name, path=directory)
+        except TypeError:
+            # Test doubles sometimes replace shutil.which with a one-argument callable.
+            found = ""
+        if not found:
+            continue
+        key = os.path.normcase(os.path.abspath(found))
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append(found)
+    return results
+
+
 def run_tool_path(path: str, args: list[str], timeout: float = 12) -> tuple[int, str]:
     """Run a tool by full path; batch wrappers on Windows (.bat/.cmd) go through cmd.exe."""
     if os.name == "nt" and Path(path).suffix.lower() in (".bat", ".cmd"):
@@ -145,6 +182,27 @@ def _rocblas_supports_gfx803(root: Path | None) -> bool:
     return False
 
 
+# Headers that a usable MSVC STL include tree must contain; a directory with only yvals_core.h
+# is a broken shell (e.g. a partial extract or a stub).
+_MSSTL_KEY_HEADERS = ("vector", "type_traits", "string", "cstddef")
+
+
+def _msstl_key_headers_present(directory: Path) -> bool:
+    return all(is_file_safe(directory / name) for name in _MSSTL_KEY_HEADERS)
+
+
+def _msstl_toolset_series(directory: Path) -> str:
+    """Return the MSVC toolset series (``14.4``) for ``.../VC/Tools/MSVC/<ver>/include``."""
+    parts = [part.name for part in directory.parents]
+    if "MSVC" not in parts:
+        return ""
+    index = parts.index("MSVC")
+    if index == 0:
+        return ""
+    match = re.match(r"(\d+)\.(\d+)", parts[index - 1])
+    return f"{match.group(1)}.{match.group(2)}" if match else ""
+
+
 def _msstl_compatible(directory: Path, clang_major: int) -> bool:
     """Whether ``directory`` holds MSVC STL headers usable with this clang major."""
     header = directory / "yvals_core.h"
@@ -158,26 +216,94 @@ def _msstl_compatible(directory: Path, clang_major: int) -> bool:
     if match:
         required = int(match.group(1))
         return clang_major == 0 or required <= clang_major
+    # VS 2022 toolsets (14.3x/14.4x) predate the Clang 20 requirement and work with ROCm 5.7's
+    # Clang 17; VS 2026 (14.5x) headers require Clang 20+. Other header drops fall back to the
+    # conservative rule below.
+    series = _msstl_toolset_series(directory)
+    if not series:
+        name_match = re.search(r"(\d+)\.(\d+)", directory.name)
+        if name_match:
+            series = f"{name_match.group(1)}.{name_match.group(2)}"
+    if series.startswith("14."):
+        try:
+            second = series.split(".", 1)[1]
+            # Toolset versions are 14.3x/14.4x/14.5x (e.g. 14.44.35207); 14.4 -> 4, 14.44 -> 4.
+            minor = int(second) // 10 if len(second) > 1 else int(second)
+        except ValueError:
+            minor = 0
+        if 3 <= minor <= 4:
+            return clang_major == 0 or clang_major >= 17
+        if minor >= 5:
+            return clang_major == 0 or clang_major >= 20
     # Headers without a Clang requirement predate the check; only trust them with a new clang.
     return clang_major >= 20
 
 
+def _vs_msvc_include_dirs() -> list[Path]:
+    """MSVC STL include directories shipped with installed Visual Studio instances."""
+    bases: list[Path] = []
+    for env_name in ("ProgramFiles", "ProgramFiles(x86)"):
+        value = os.environ.get(env_name)
+        if value:
+            bases.append(Path(value) / "Microsoft Visual Studio")
+    found: list[Path] = []
+    seen: set[str] = set()
+    for base in bases:
+        if not is_dir_safe(base):
+            continue
+        for pattern in (
+            os.path.join(str(base), "*", "*", "VC", "Tools", "MSVC", "*", "include"),
+            os.path.join(str(base), "VC", "Tools", "MSVC", "*", "include"),
+        ):
+            try:
+                matches = glob.glob(pattern)
+            except (OSError, ValueError):
+                matches = []
+            for match in matches:
+                directory = Path(match)
+                if not is_dir_safe(directory):
+                    continue
+                key = os.path.normcase(os.path.abspath(str(directory)))
+                if key in seen:
+                    continue
+                seen.add(key)
+                found.append(directory)
+    found.sort(key=lambda path: version_numbers(path.parent.name), reverse=True)
+    return found
+
+
 def _find_compat_stl(clang_major: int) -> str:
-    """First acceptable MSVC STL header directory, or an empty string."""
-    candidates: list[Path] = []
+    """First acceptable MSVC STL header directory, or an empty string.
+
+    Priority: the explicit ``LLAMA_PANEL_MSSTL_DIR`` override, then MSVC STL headers shipped
+    with an installed Visual Studio 2022/2026 toolset (14.3x/14.4x work with Clang 17), then
+    ``MSSTL-*`` drops under ``<SystemDrive>\\Tools``. Auto-discovered trees must contain the
+    key headers; the explicit override is trusted as long as yvals_core.h is compatible (this
+    keeps existing fixtures with a minimal header tree working).
+    """
     env_dir = os.environ.get("LLAMA_PANEL_MSSTL_DIR")
     if env_dir:
-        candidates.append(Path(env_dir))
+        candidate = Path(env_dir)
+        if is_dir_safe(candidate) and _msstl_compatible(candidate, clang_major):
+            return str(candidate)
+    for candidate in _vs_msvc_include_dirs():
+        if not _msstl_key_headers_present(candidate):
+            continue
+        if _msstl_compatible(candidate, clang_major):
+            return str(candidate)
     drive = os.environ.get("SystemDrive") or "C:"
+    if not drive.endswith(("\\", "/")):
+        drive += "\\" if os.name == "nt" else "/"
     try:
-        matches = glob.glob(os.path.join(f"{drive}\\", "Tools", "MSSTL-*"))
+        matches = glob.glob(os.path.join(drive, "Tools", "MSSTL-*"))
     except (OSError, ValueError):
         matches = []
     found = [Path(match) for match in matches if is_dir_safe(match)]
     found.sort(key=lambda path: version_numbers(path.name), reverse=True)
-    candidates.extend(found)
-    for candidate in candidates:
-        if is_dir_safe(candidate) and _msstl_compatible(candidate, clang_major):
+    for candidate in found:
+        if not _msstl_key_headers_present(candidate):
+            continue
+        if _msstl_compatible(candidate, clang_major):
             return str(candidate)
     return ""
 
@@ -718,16 +844,40 @@ class Platform:
                 "version": probe["version"],
                 "error": f"git --version 输出异常：{probe['version']}",
             }
+        if probe["ok"] and name == "ninja" and not re.match(r"^\d+(?:\.\d+)+", probe["version"]):
+            return {
+                "ok": False,
+                "version": probe["version"],
+                "error": f"ninja --version 输出异常：{probe['version']}",
+            }
         return probe
 
     def tools(self) -> dict:
         tools = {}
         for name in self.tool_names():
-            path = shutil.which(name) or ""
-            if not path:
+            primary = shutil.which(name) or ""
+            candidates: list[str] = []
+            seen: set[str] = set()
+            for candidate in (primary, *which_all(name)):
+                if not candidate or is_store_stub_path(candidate):
+                    continue
+                key = os.path.normcase(os.path.abspath(candidate))
+                if key in seen:
+                    continue
+                seen.add(key)
+                candidates.append(candidate)
+            if not candidates:
                 tools[name] = {"path": "", "version": "", "ok": False, "error": ""}
                 continue
+            path = candidates[0]
             probe = self._probe_tool(name, path)
+            if not probe.get("ok"):
+                for alt_path in candidates[1:]:
+                    alt_probe = self._probe_tool(name, alt_path)
+                    if alt_probe.get("ok"):
+                        path = alt_path
+                        probe = alt_probe
+                        break
             tools[name] = {"path": path, "version": "", **probe}
         return tools
 

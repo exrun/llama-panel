@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import time
 from pathlib import Path
@@ -13,11 +14,62 @@ _CACHE: dict = {"at": 0.0, "info": None}
 CACHE_TTL = 120.0
 
 
+def disk_free_for(path) -> float:
+    """Free space in GiB for the volume containing ``path`` (0.0 when unavailable)."""
+    try:
+        return round(shutil.disk_usage(Path(path)).free / 1024**3, 1)
+    except (OSError, ValueError, TypeError):
+        return 0.0
+
+
+def _system_root() -> Path:
+    if os.name == "nt":
+        drive = os.environ.get("SystemDrive") or "C:"
+        return Path(drive.rstrip("\\/") + "\\")
+    return Path("/")
+
+
+def disk_paths() -> list[dict]:
+    """Free-space entries for the locations the panel cares about (home, system root, cwd)."""
+    home = Path.home()
+    try:
+        cwd = Path.cwd()
+    except OSError:
+        cwd = home
+    entries: list[dict] = []
+    seen: set[str] = set()
+    for kind, path in (("home", home), ("system", _system_root()), ("cwd", cwd)):
+        try:
+            text = str(path)
+        except OSError:
+            continue
+        key = os.path.normcase(text.rstrip("\\/") or text)
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append({"kind": kind, "path": text, "free_gib": disk_free_for(path)})
+    return entries
+
+
+def disk_info() -> dict:
+    """Structured disk information: ``home`` summary plus per-location ``paths``."""
+    paths = disk_paths()
+    home = next(
+        (item for item in paths if item["kind"] == "home"),
+        {"path": str(Path.home()), "free_gib": 0.0},
+    )
+    return {
+        "home": {"path": home["path"], "free_gib": home["free_gib"]},
+        "paths": paths,
+    }
+
+
 def detect(force: bool = False) -> dict:
     now = time.monotonic()
     if not force and _CACHE["info"] and now - _CACHE["at"] < CACHE_TTL:
         return _CACHE["info"]
     adapter = current_platform()
+    disk = disk_info()
     info = {
         "platform": adapter.key,
         "cpu": adapter.cpu(),
@@ -26,7 +78,9 @@ def detect(force: bool = False) -> dict:
         "cuda": adapter.cuda(),
         "vulkan": adapter.vulkan(),
         "tools": adapter.tools(),
-        "disk_free_gib": round(shutil.disk_usage(Path.home()).free / 1024**3, 1),
+        "disk_free_gib": disk["home"]["free_gib"],
+        "disk_paths": disk["paths"],
+        "disk": disk,
         "detected_at": time.time(),
     }
     _CACHE["info"] = info
@@ -110,5 +164,15 @@ def summary_lines(info: dict | None = None) -> list[str]:
             + ("" if vulkan.get("glslc") else "（缺 glslc）")
             + ("" if vulkan.get("headers") else "（缺 vulkan 头文件）")
         )
-    lines.append(f"磁盘可用：{info.get('disk_free_gib', '?')} GiB")
+    disk_entries = info.get("disk_paths") or (info.get("disk") or {}).get("paths") or []
+    if disk_entries:
+        labels = {"home": "用户目录", "system": "系统盘", "cwd": "当前目录"}
+        for item in disk_entries:
+            kind = str(item.get("kind") or "")
+            label = labels.get(kind, kind or "路径")
+            path = item.get("path") or ""
+            suffix = f" {path}" if path else ""
+            lines.append(f"磁盘可用（{label}{suffix}）：{item.get('free_gib', '?')} GiB")
+    else:
+        lines.append(f"磁盘可用：{info.get('disk_free_gib', '?')} GiB")
     return lines

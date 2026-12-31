@@ -5,7 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-31
+
+### Added
+
+- **RX 590 / gfx803 (Polaris) + community ROCm 5.7 out-of-the-box support**: Windows packages now ship `llama-panel-hip-launcher.exe` (built from the same `hip_legacy_compile.py` kernel-argument padding code) so gfx803 builds work without an external Python installation or `.cmd` wrapper. Source runs fall back to a verified Python 3.10+ interpreter (Windows Store `WindowsApps` aliases and reparse points are skipped before execution). The launcher handles response files and separated `--offload-arch`, enforces per-step timeouts, and records the selected launcher in the install manifest.
+- **Zero-config environment hardening**: Ninja is now a first-class Environment-page component with portable download/install (required and one-click for Windows HIP), Windows SDK / `mt.exe` / `link.exe` validation is included in MSVC checks, compatible MSSTL headers are auto-discovered (including VS 2022/2026 toolchains), Linux Vulkan ICD is included in the status decision, and disk usage is reported per relevant path. The environment state model adds `incompatible` for CUDA/VS and ROCm/GPU mismatches; Store stubs are filtered out and `WindowsApps` is moved off the front of PATH.
+- **Reproducible/atomic builds**: explicit `build_env()` keeps system/MSVC/SDK/proxy variables, prepends detected tool directories, merges `profile.env` safely, and records a redacted build snapshot in logs/manifests; protected `cmake_vars` cannot silently break legacy/HIP backends; cache fingerprints trigger full cleanup of stale generated artifacts; `_copy_install()` uses staging + backup/rollback; commit metadata is captured before configure.
+- **Verification, logs and diagnostics**: full job logs persist to disk with copy/save/open-directory UI; child output decoding falls back from UTF-8 to locale/GBK; cancellation kills the full process tree and timeouts terminate children; `installs.probe()` checks exit codes/timeouts/expected backend/GPU devices; new `services/verification.py` runs a minimal `llama-cli` L3 smoke inference (`-ngl 99` on GPU, `-ngl 0` on CPU) and builder records `verified` / `unverified` / failure (failed verification does not register a default version); diagnostics bundle and reproduction-command helpers added. A smoke model can be supplied via `LLAMA_PANEL_SMOKE_MODEL` or `llama_panel/data/smoke.gguf`.
 
 ### Fixed
 
@@ -77,6 +84,7 @@ First public release, Linux (GTK4 / libadwaita).
 - Packaging: Debian package, relocatable Linux tarball, Arch `PKGBUILD`, user-level `make install`.
 - Open-source project scaffolding: MIT license, English and Chinese README, architecture and known-issues docs, issue/PR templates, CI workflow, release workflow, platform adapter layer for Linux/Windows/macOS, pytest test suite.
 
-[Unreleased]: https://github.com/exrun/llama-panel/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/exrun/llama-panel/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/exrun/llama-panel/releases/tag/v0.3.0
 [0.2.0]: https://github.com/exrun/llama-panel/releases/tag/v0.2.0
 [0.1.0]: https://github.com/exrun/llama-panel/releases/tag/v0.1.0

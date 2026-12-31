@@ -120,7 +120,7 @@ make run            # 或 make install（安装到 ~/.local）/ make uninstall
 
 后端定义在 `llama_panel/data/build_profiles.json`（标签、支持的系统、CMake 变量模板），`builder.py` 负责渲染（如 `GPU_TARGETS=${arch}`）、选择生成器（Ninja、Unix Makefiles、经 `vswhere` 探测的 Visual Studio + `-A x64`）并处理多配置产物目录（`bin/Release/`）。
 
-- **HIP**：用 `rocminfo` 探测 gfx 架构；`GGML_HIP_MMQ_MFMA` 只对 CDNA 架构（gfx908/gfx90a/gfx94x/gfx950）开启，Vega/RDNA 关闭。若显卡为 gfx803 且已装 ROCm 5.x SDK 的 rocBLAS 含 gfx803 内核，面板自动启用 gfx803 兼容模式，直接构建当前 llama.cpp 版本（无需切回旧 tag）：Windows 上改用 ROCm clang 17 + Ninja、兼容 MSVC STL（如 `C:\Tools\MSSTL-14.40` 或 `LLAMA_PANEL_MSSTL_DIR`）、关闭 AVX2/FMA/Flash Attention 等兼容参数，通过缓存目录中的影子 HIP CMake 包通过 ROCm 6.3 版本检查，并用编译启动器把奇数 8 字节内核参数槽补齐到 16 字节以规避 ROCm 5.7 Windows 运行时崩溃；需要 `PATH` 中有可用的真实 Python 3.10+（会自动跳过 Microsoft Store 的 `WindowsApps` 占位符），否则预检会报错。
+- **HIP**：用 `rocminfo` 探测 gfx 架构；`GGML_HIP_MMQ_MFMA` 只对 CDNA 架构（gfx908/gfx90a/gfx94x/gfx950）开启，Vega/RDNA 关闭。若显卡为 gfx803（如 RX 580 / RX 590）且已装 ROCm 5.x SDK 的 rocBLAS 含 gfx803 内核，面板自动启用 gfx803 兼容模式，直接构建当前 llama.cpp 版本（无需切回旧 tag）：在社区 ROCm 5.7 上，Windows 会改用 ROCm clang 17 + Ninja、兼容 MSVC STL（如 `C:\Tools\MSSTL-14.40` 或 `LLAMA_PANEL_MSSTL_DIR`）、关闭 AVX2/FMA/Flash Attention 等兼容参数，通过缓存目录中的影子 HIP CMake 包通过 ROCm 6.3 版本检查，并使用随包分发的 `llama-panel-hip-launcher` 启动器把奇数 8 字节内核参数槽补齐到 16 字节，以规避 ROCm 5.7 Windows 运行时崩溃。打包版无需外部 Python；源码运行时会回退到经实测可用的 Python 3.10+。Ninja 已纳入环境页并可一键安装。
 - **Vulkan**：需要 `glslc`、Vulkan 头文件与 loader。
 - **CUDA**：检测到 `nvcc` 时提供；按第一块 GPU 的 compute capability 设置 `CMAKE_CUDA_ARCHITECTURES`。
 - **Metal**：macOS 上提供。

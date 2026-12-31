@@ -204,3 +204,45 @@ def test_preflight_reports_missing_msvc_on_windows(tmp_path):
     }
     items = builder.preflight(profile, {"path": str(repo_dir)}, info)
     assert any(item["level"] == "error" and "MSVC" in item["text"] for item in items)
+
+
+def test_artifact_dir_rejects_empty_or_non_binary_bin(tmp_path):
+    build = tmp_path / "build"
+    (build / "bin").mkdir(parents=True)
+    with pytest.raises(builder.BuildError):
+        builder._artifact_dir(build)
+    (build / "bin" / "ggml.dll").write_text("x", encoding="utf-8")
+    with pytest.raises(builder.BuildError):
+        builder._artifact_dir(build)
+
+
+def test_artifact_dir_skips_invalid_config_dir(tmp_path):
+    build = tmp_path / "build"
+    release = build / "bin" / "Release"
+    release.mkdir(parents=True)
+    (release / "ggml.dll").write_text("x", encoding="utf-8")
+    (build / "bin" / "llama-cli.exe").write_text("x", encoding="utf-8")
+    assert builder._artifact_dir(build) == build / "bin"
+    assert builder._artifact_dir(build, generator="Ninja") == build / "bin"
+
+
+def test_artifact_dir_prefers_flat_bin_for_single_config_and_release_for_multi(tmp_path):
+    build = tmp_path / "build"
+    release = build / "bin" / "Release"
+    release.mkdir(parents=True)
+    (release / "llama-server.exe").write_text("x", encoding="utf-8")
+    (build / "bin" / "llama-server.exe").write_text("x", encoding="utf-8")
+    assert builder._artifact_dir(build, generator="Ninja") == build / "bin"
+    assert builder._artifact_dir(build, generator="Visual Studio 17 2022") == release
+
+
+def test_copy_install_uses_expected_generator_layout(tmp_path):
+    build = tmp_path / "build"
+    release = build / "bin" / "Release"
+    release.mkdir(parents=True)
+    (release / "llama-server.exe").write_text("old", encoding="utf-8")
+    (build / "bin" / "llama-server.exe").write_text("new", encoding="utf-8")
+    dest = tmp_path / "install"
+    count = builder._copy_install(build, dest, generator="Ninja")
+    assert count == 1
+    assert (dest / "llama-server.exe").read_text(encoding="utf-8") == "new"

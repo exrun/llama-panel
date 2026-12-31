@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -65,19 +67,112 @@ def pick_folder(parent, title: str) -> str | None:
     return path or None
 
 
-def log_dialog(parent, title: str, lines: list[str], width: int = 980, height: int = 620) -> None:
-    dialog = QDialog(parent)
-    dialog.setWindowTitle(title)
-    dialog.resize(width, height)
-    layout = QVBoxLayout(dialog)
-    layout.setContentsMargins(14, 14, 14, 14)
-    view = QPlainTextEdit()
-    view.setReadOnly(True)
-    view.setFont(widgets.mono_font())
-    view.setPlainText("\n".join(lines[-4000:]))
-    layout.addWidget(view, 1)
-    row = widgets.hbox_layout(None, widgets.button("关闭", on_click=dialog.accept))
-    layout.addLayout(row)
+class LogDialog(QDialog):
+    """任务日志查看器：支持复制全部、另存为、打开日志目录。"""
+
+    def __init__(
+        self,
+        parent,
+        title: str,
+        lines: list[str] | None = None,
+        width: int = 980,
+        height: int = 620,
+        job=None,
+        log_path=None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(width, height)
+        if isinstance(lines, str):
+            self.lines = lines.splitlines()
+        else:
+            self.lines = list(lines or [])
+        path_value = log_path if log_path is not None else getattr(job, "log_path", None)
+        self.log_path = Path(path_value) if path_value else None
+        if not self.lines and job is not None and hasattr(job, "full_log"):
+            try:
+                self.lines = job.full_log().splitlines()
+            except Exception:  # noqa: BLE001 - 日志读取失败时仍显示空对话框
+                self.lines = []
+        if not self.lines and self.log_path is not None and self.log_path.is_file():
+            try:
+                if self.log_path.stat().st_size <= 4 * 1024 * 1024:
+                    self.lines = self.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                self.lines = []
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        self.view = QPlainTextEdit()
+        self.view.setReadOnly(True)
+        self.view.setFont(widgets.mono_font())
+        self.view.setPlainText("\n".join(self.lines[-4000:]))
+        layout.addWidget(self.view, 1)
+        self.status_label = widgets.dim("")
+        layout.addWidget(self.status_label)
+        buttons = [
+            widgets.button("复制全部", on_click=self._copy_all),
+            widgets.button("另存为", on_click=self._save_as),
+        ]
+        if self.log_path is not None:
+            buttons.append(widgets.button("打开日志目录", on_click=self._open_log_dir))
+        row = widgets.hbox_layout(*buttons, None, widgets.button("关闭", on_click=self.accept))
+        layout.addLayout(row)
+
+    def _copy_all(self) -> None:
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(self.view.toPlainText())
+        self.status_label.setText("已复制全部日志")
+
+    def _save_as(self) -> None:
+        default_name = self.log_path.name if self.log_path else "task.log"
+        initial = str(self.log_path) if self.log_path else str(Path.home() / default_name)
+        path, _selected = QFileDialog.getSaveFileName(
+            self,
+            "保存日志",
+            initial,
+            "日志文件 (*.log *.txt);;所有文件 (*)",
+        )
+        if not path:
+            return
+        target = Path(path)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(self.view.toPlainText(), encoding="utf-8")
+        except OSError as exc:
+            self.status_label.setText(f"保存失败：{exc}")
+            return
+        self.status_label.setText(f"已保存到 {target}")
+
+    def _open_log_dir(self) -> None:
+        if self.log_path is None:
+            return
+        directory = self.log_path.parent
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
+
+
+def log_dialog(
+    parent,
+    title: str,
+    lines: list[str] | None = None,
+    width: int = 980,
+    height: int = 620,
+    job=None,
+    log_path=None,
+    text: str | None = None,
+) -> None:
+    if lines is None:
+        if isinstance(text, str):
+            lines = text.splitlines()
+        elif text is not None:
+            lines = list(text)
+        else:
+            lines = []
+    dialog = LogDialog(parent, title, lines, width=width, height=height, job=job, log_path=log_path)
     dialog.exec()
 
 
@@ -130,15 +225,23 @@ class ProfileDialog(QDialog):
         super().__init__(parent)
         self.repo = repo
         self.editing = profile is not None
-        self.info = info
+        self.info = info or {}
         self.setWindowTitle("编辑构建配置" if self.editing else "新建构建配置")
         self.resize(620, 600)
         self.result_data: dict | None = None
 
         self.backends = list(builder.load_backends().keys())
-        arch = detect.amd_arch(info) if info.get("rocm", {}).get("installed") else ""
-        default_backend = "hip" if (info.get("rocm", {}).get("installed") and arch) else "cpu"
-        base = profile or builder.make_profile(repo, default_backend, arch, info)
+        rocm = self.info.get("rocm") or {}
+        arch = detect.amd_arch(self.info) if rocm.get("installed") else ""
+        default_backend = "hip" if (rocm.get("installed") and arch) else "cpu"
+        if profile is not None:
+            base = dict(profile)
+        else:
+            base = builder.make_profile(repo, default_backend, arch, self.info)
+        base.setdefault("backend", default_backend)
+        base.setdefault("arch", "")
+        base.setdefault("build_dir", "")
+        base.setdefault("generator", "")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -150,6 +253,7 @@ class ProfileDialog(QDialog):
         content_layout.setSpacing(8)
 
         self.name_edit = QLineEdit(base.get("name", ""))
+        self.name_edit.textEdited.connect(self._name_edited)
         content_layout.addWidget(widgets.row("名称", "在面板里显示的名字", right=self.name_edit))
 
         self.backend_combo = QComboBox()
@@ -162,8 +266,13 @@ class ProfileDialog(QDialog):
         self.arch_edit = QLineEdit(base.get("arch", ""))
         self.arch_edit.setPlaceholderText("gfx906")
         content_layout.addWidget(widgets.row("gfx 架构", "HIP 构建必填，例如 gfx1100", right=self.arch_edit))
+        self.arch_hint = widgets.dim("", wrap=True)
+        content_layout.addWidget(self.arch_hint)
+        self.arch_edit.textChanged.connect(self._update_arch_hint)
+        self.arch_edit.textChanged.connect(self._arch_changed)
 
         self.dir_edit = QLineEdit(base.get("build_dir", ""))
+        self.dir_edit.textEdited.connect(self._dir_edited)
         content_layout.addWidget(
             widgets.row("构建目录", "留空则使用仓库下的 build-panel-*", right=self.dir_edit)
         )
@@ -185,7 +294,6 @@ class ProfileDialog(QDialog):
         self.vars_edit.setPlainText(self._render_vars(base.get("cmake_vars") or {}))
         self.vars_edit.setFixedHeight(110)
         content_layout.addWidget(self.vars_edit)
-        rocm = info.get("rocm") or {}
         if rocm.get("installed"):
             content_layout.addWidget(
                 widgets.dim(f"ROCm {rocm.get('version') or '?'} · clang {rocm.get('clang') or '未找到'}")
@@ -205,6 +313,19 @@ class ProfileDialog(QDialog):
         layout.addWidget(buttons)
 
         self.base = base
+        self._backend = str(base.get("backend") or "cpu")
+        self._auto_name = f"{builder.backend_label(self._backend)} {base.get('arch', '')}".strip()
+        self._name_is_auto = self.name_edit.text().strip() == self._auto_name
+        old_default_generator = builder.default_generator_for_backend(self._backend, self.info)
+        current_generator = str(base.get("generator") or "")
+        self._generator_is_auto = not current_generator or current_generator == old_default_generator
+        if not current_generator:
+            self.base["generator"] = old_default_generator
+        base_arch = str(base.get("arch") or "") if self._backend == "hip" else ""
+        base_dir = str(base.get("build_dir") or "")
+        self._dir_is_auto = not base_dir or self._same_dir(
+            base_dir, self._default_build_dir(self._backend, base_arch)
+        )
         self._backend_changed(self.backend_combo.currentIndex())
 
     @staticmethod
@@ -223,9 +344,83 @@ class ProfileDialog(QDialog):
                 variables[key] = value
         return variables
 
+    def _default_build_dir(self, backend: str, arch: str) -> str:
+        suffix = f"{backend}-{arch}" if arch else backend
+        return str(Path(self.repo["path"]) / f"build-panel-{suffix}")
+
+    @staticmethod
+    def _same_dir(left: str, right: str) -> bool:
+        def norm(value: str) -> str:
+            return str(value or "").strip().strip('"').replace("\\", "/").rstrip("/").lower()
+
+        return norm(left) == norm(right)
+
+    def _current_backend(self) -> str:
+        index = self.backend_combo.currentIndex()
+        return self.backends[index] if 0 <= index < len(self.backends) else "cpu"
+
+    def _detected_arch(self) -> str:
+        try:
+            return str(detect.amd_arch(self.info) or "")
+        except Exception:  # noqa: BLE001 - 提示信息不应影响对话框
+            return ""
+
+    def _name_edited(self, _text: str = "") -> None:
+        self._name_is_auto = False
+
+    def _dir_edited(self, _text: str = "") -> None:
+        self._dir_is_auto = False
+
+    def _arch_changed(self, text: str) -> None:
+        if not hasattr(self, "_dir_is_auto"):
+            return
+        if self._current_backend() == "hip" and self._dir_is_auto:
+            self.dir_edit.setText(self._default_build_dir("hip", text.strip()))
+        self._update_arch_hint()
+
+    def _update_arch_hint(self, *_args) -> None:
+        if not hasattr(self, "arch_hint"):
+            return
+        text = ""
+        if self._current_backend() == "hip":
+            arch = self.arch_edit.text().strip()
+            detected = self._detected_arch()
+            if arch and detected and arch != detected:
+                text = f"提示：当前检测到的 AMD 显卡架构为 {detected}，与填写的 {arch} 不一致"
+        self.arch_hint.setText(text)
+
     def _backend_changed(self, index: int) -> None:
         backend = self.backends[index] if 0 <= index < len(self.backends) else "cpu"
+        old_backend = getattr(self, "_backend", backend)
+        if backend != old_backend:
+            old_arch = self.arch_edit.text().strip() if old_backend == "hip" else ""
+            new_arch = self.arch_edit.text().strip() if backend == "hip" else ""
+            current_dir = self.dir_edit.text().strip()
+            old_default_dir = self._default_build_dir(old_backend, old_arch)
+            if not current_dir or self._dir_is_auto or self._same_dir(current_dir, old_default_dir):
+                self.dir_edit.setText(self._default_build_dir(backend, new_arch))
+                self._dir_is_auto = True
+
+            current_generator = str(self.base.get("generator") or "")
+            old_default_generator = builder.default_generator_for_backend(old_backend, self.info)
+            hip_leftover = old_backend == "hip" and backend != "hip" and current_generator == "Ninja"
+            if (
+                self._generator_is_auto
+                or hip_leftover
+                or not current_generator
+                or current_generator == old_default_generator
+            ):
+                self.base["generator"] = builder.default_generator_for_backend(backend, self.info)
+                self._generator_is_auto = True
+
+            if self._name_is_auto:
+                new_name = f"{builder.backend_label(backend)} {new_arch}".strip()
+                self.name_edit.setText(new_name)
+                self._auto_name = new_name
+            self._backend = backend
         self.arch_edit.setEnabled(backend == "hip")
+        if hasattr(self, "arch_hint"):
+            self._update_arch_hint()
 
     def _save(self) -> None:
         name = self.name_edit.text().strip()
@@ -235,9 +430,7 @@ class ProfileDialog(QDialog):
         index = self.backend_combo.currentIndex()
         backend = self.backends[index] if 0 <= index < len(self.backends) else "cpu"
         arch = self.arch_edit.text().strip() if backend == "hip" else ""
-        build_dir = self.dir_edit.text().strip() or str(
-            Path(self.repo["path"]) / f"build-panel-{backend}-{arch or 'cpu'}"
-        )
+        build_dir = self.dir_edit.text().strip() or self._default_build_dir(backend, arch)
         data = dict(self.base)
         data.update(
             {
@@ -245,6 +438,7 @@ class ProfileDialog(QDialog):
                 "backend": backend,
                 "arch": arch,
                 "build_dir": build_dir,
+                "generator": str(self.base.get("generator") or ""),
                 "jobs": int(self.jobs_spin.value()),
                 "native": bool(self.native_check.isChecked()),
                 "cmake_vars": self._parse_vars(),

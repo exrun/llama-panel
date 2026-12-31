@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pytest
+
 from llama_panel.services import builder, compat, rocm_support, toolchain
 
 
@@ -281,9 +283,11 @@ def test_status_cuda_surfaces_msvc_mismatch_recommendation():
         },
     }
     entry = {e["id"]: e for e in toolchain.status(info)}["cuda"]
-    assert entry["ok"] is True and entry["state"] == "ready"
+    assert entry["ok"] is False and entry["state"] == "incompatible"
+    assert entry["incompatible"] is True and entry["broken"] is False
     assert "13.2" in entry["recommendation"]
     assert "13.2" in entry["check"]
+    assert entry["fix_action"]
 
 
 # -- builder wiring ---------------------------------------------------------------
@@ -501,7 +505,10 @@ def test_hip_compat_legacy_gfx803_accepts_rocm_57_without_switching(tmp_path):
     assert compat.hip_compatible_tag("5.7") == "b6150"
 
 
-def test_preflight_and_generator_legacy_gfx803(tmp_path):
+def test_preflight_and_generator_legacy_gfx803(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        builder, "_bundled_hip_launcher", lambda: str(tmp_path / "llama-panel-hip-launcher.exe")
+    )
     repo = tmp_path / "llama.cpp"
     _write_hip_cmake(repo, "6.3")
     profile = {
@@ -522,8 +529,12 @@ def test_preflight_and_generator_legacy_gfx803(tmp_path):
     assert profile_h["generator"] == "Ninja"
 
 
-def test_resolve_vars_legacy_gfx803_windows_compat_setup(tmp_path):
-    from llama_panel.services import config
+def test_resolve_vars_legacy_gfx803_windows_compat_setup(tmp_path, monkeypatch):
+    cache = tmp_path / "cache dir"
+    launcher = tmp_path / "llama-panel-hip-launcher.exe"
+    launcher.write_text("bundled launcher", encoding="utf-8")
+    monkeypatch.setattr(builder.config, "cache_dir", lambda: cache)
+    monkeypatch.setattr(builder, "_bundled_hip_launcher", lambda: str(launcher))
 
     repo = tmp_path / "llama.cpp"
     _write_hip_cmake(repo, "6.3")
@@ -548,8 +559,9 @@ def test_resolve_vars_legacy_gfx803_windows_compat_setup(tmp_path):
     # ROCm 5.7's hip-config.cmake asks for CMake 3.3, which CMake 4.x rejects by default.
     assert variables["CMAKE_POLICY_VERSION_MINIMUM"] == "3.5"
 
-    legacy_dir = config.cache_dir() / "hip-legacy"
-    assert "-I" + (legacy_dir / "include").as_posix() in flags
+    legacy_dir = cache / "hip-legacy"
+    assert f'-I"{(legacy_dir / "include").as_posix()}"' in flags
+    assert '-isystem "C:/Tools/MSSTL-14.40"' in flags
     assert (legacy_dir / "include" / "hip" / "hip_fp8.h").is_file()
     assert (legacy_dir / "include" / "hip" / "hip_bf16.h").is_file()
     assert Path(variables["hip_DIR"]) == legacy_dir / "cmake" / "hip"
@@ -559,13 +571,37 @@ def test_resolve_vars_legacy_gfx803_windows_compat_setup(tmp_path):
     assert "hip-config.cmake" in config_file
 
     assert variables["GGML_CCACHE"] == "OFF"
-    launcher = Path(variables["CMAKE_CXX_COMPILER_LAUNCHER"])
-    assert launcher.is_file() and launcher.suffix.lower() == ".cmd"
-    assert "hip_legacy_compile.py" in launcher.read_text(encoding="utf-8")
-    assert (legacy_dir / "hip_legacy_compile.py").is_file()
+    assert variables["CMAKE_CXX_COMPILER_LAUNCHER"] == str(launcher)
+    assert variables["CMAKE_CXX_COMPILER_LAUNCHER"].endswith(".exe")
+    assert not list(legacy_dir.glob("*.cmd"))
+    assert not (legacy_dir / "hip_legacy_compile.py").exists()
 
 
-def test_resolve_vars_legacy_gfx803_falls_back_to_stl_shim_flags(tmp_path):
+def test_resolve_vars_legacy_gfx803_source_fallback_uses_python_script_list(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    fake_python = str(tmp_path / "Python Real" / "python.exe")
+    monkeypatch.setattr(builder.config, "cache_dir", lambda: cache)
+    monkeypatch.setattr(builder, "_bundled_hip_launcher", lambda: "")
+    monkeypatch.setattr(builder, "_launcher_python", lambda: fake_python)
+
+    repo = tmp_path / "llama.cpp"
+    _write_hip_cmake(repo, "6.3")
+    info = _legacy_gfx803_info(tmp_path)
+    variables = builder.resolve_vars({"backend": "hip", "arch": "gfx803", "native": True}, info, str(repo))
+    script = builder.DATA_DIR / "hip_legacy_compile.py"
+    assert script.is_file()
+    assert variables["CMAKE_CXX_COMPILER_LAUNCHER"] == f"{fake_python};{script}"
+    legacy_dir = cache / "hip-legacy"
+    assert not list(legacy_dir.glob("*.cmd"))
+    assert not (legacy_dir / "hip_legacy_compile.py").exists()
+    assert f'-I"{(legacy_dir / "include").as_posix()}"' in variables["CMAKE_CXX_FLAGS"]
+
+
+def test_resolve_vars_legacy_gfx803_falls_back_to_stl_shim_flags(tmp_path, monkeypatch):
+    monkeypatch.setattr(builder.config, "cache_dir", lambda: tmp_path / "cache")
+    monkeypatch.setattr(
+        builder, "_bundled_hip_launcher", lambda: str(tmp_path / "llama-panel-hip-launcher.exe")
+    )
     repo = tmp_path / "llama.cpp"
     _write_hip_cmake(repo, "6.3")
     info = _legacy_gfx803_info(tmp_path, compat_stl="")
@@ -578,6 +614,58 @@ def test_resolve_vars_legacy_gfx803_falls_back_to_stl_shim_flags(tmp_path):
     assert "-mfma" in flags.split()
 
 
+def test_bundled_hip_launcher_resolves_next_to_frozen_executable(tmp_path, monkeypatch):
+    name = "llama-panel-hip-launcher.exe" if os.name == "nt" else "llama-panel-hip-launcher"
+    panel = tmp_path / ("llama-panel.exe" if os.name == "nt" else "llama-panel")
+    panel.write_text("", encoding="utf-8")
+    helper = tmp_path / name
+    helper.write_text("", encoding="utf-8")
+    monkeypatch.setattr(builder.sys, "executable", str(panel))
+    monkeypatch.setattr(builder.sys, "frozen", False, raising=False)
+    assert builder._bundled_hip_launcher() == ""
+    monkeypatch.setattr(builder.sys, "frozen", True, raising=False)
+    assert Path(builder._bundled_hip_launcher()) == helper.resolve()
+
+
+def test_hip_legacy_assets_raises_when_no_launcher_available(tmp_path, monkeypatch):
+    monkeypatch.setattr(builder.config, "cache_dir", lambda: tmp_path / "cache")
+    monkeypatch.setattr(builder, "_bundled_hip_launcher", lambda: "")
+    monkeypatch.setattr(builder, "_launcher_python", lambda: "")
+    info = _legacy_gfx803_info(tmp_path)
+    with pytest.raises(builder.BuildError, match="launcher"):
+        builder._hip_legacy_assets(info)
+
+
+def test_preflight_legacy_gfx803_errors_without_launcher(tmp_path, monkeypatch):
+    monkeypatch.setattr(builder, "_bundled_hip_launcher", lambda: "")
+    monkeypatch.setattr(builder, "_launcher_python", lambda: "")
+    repo = tmp_path / "llama.cpp"
+    _write_hip_cmake(repo, "6.3")
+    info = _legacy_gfx803_info(tmp_path)
+    profile = {
+        "backend": "hip",
+        "arch": "gfx803",
+        "generator": "Visual Studio 18 2026",
+        "build_dir": str(tmp_path / "build"),
+    }
+    items = builder.preflight(profile, {"path": str(repo)}, info)
+    errors = [item for item in items if item["level"] == "error"]
+    assert any("launcher" in item["text"] for item in errors)
+
+
+def test_hip_legacy_launcher_metadata_formats_bundled_and_python(tmp_path):
+    bundled = builder._hip_legacy_launcher_metadata("C:/app/llama-panel-hip-launcher.exe")
+    assert bundled == {"kind": "bundled", "path": "C:/app/llama-panel-hip-launcher.exe", "script": ""}
+    python_list = builder._hip_legacy_launcher_metadata(
+        "C:/Python Real/python.exe;C:/repo/llama_panel/data/hip_legacy_compile.py"
+    )
+    assert python_list == {
+        "kind": "python",
+        "path": "C:/Python Real/python.exe",
+        "script": "C:/repo/llama_panel/data/hip_legacy_compile.py",
+    }
+
+
 def test_launcher_python_skips_windowsapps_store_stub(tmp_path, monkeypatch):
     name = "python.exe" if os.name == "nt" else "python"
     stub_dir = tmp_path / "WindowsApps"
@@ -586,11 +674,14 @@ def test_launcher_python_skips_windowsapps_store_stub(tmp_path, monkeypatch):
     real_dir.mkdir()
     stub = stub_dir / name
     real = real_dir / name
-    stub.write_text("", encoding="utf-8")
-    real.write_text("", encoding="utf-8")
+    stub.write_text("stub", encoding="utf-8")
+    real.write_text("real", encoding="utf-8")
     fake_exe = tmp_path / ("llama-panel.exe" if os.name == "nt" else "llama-panel")
     monkeypatch.setattr(builder.sys, "executable", str(fake_exe))
     monkeypatch.setenv("PATH", os.pathsep.join([str(stub_dir), str(real_dir)]))
+    monkeypatch.setattr(builder, "_py_launcher_candidates", lambda: [])
+    monkeypatch.setattr(builder, "_registry_python_candidates", lambda: [])
+    monkeypatch.setattr(builder, "_common_python_candidates", lambda: [])
     tried: list[Path] = []
 
     def fake_works(path: str) -> bool:
@@ -599,18 +690,76 @@ def test_launcher_python_skips_windowsapps_store_stub(tmp_path, monkeypatch):
 
     monkeypatch.setattr(builder, "_python_works", fake_works)
     assert builder._launcher_python() == str(real)
-    assert tried == [stub, real]
+    assert real in tried
+    assert stub not in tried
 
 
 def test_launcher_python_returns_empty_when_only_store_stub(tmp_path, monkeypatch):
     name = "python.exe" if os.name == "nt" else "python"
     stub_dir = tmp_path / "WindowsApps"
     stub_dir.mkdir()
-    (stub_dir / name).write_text("", encoding="utf-8")
+    stub = stub_dir / name
+    stub.write_text("stub", encoding="utf-8")
     monkeypatch.setattr(builder.sys, "executable", str(tmp_path / "llama-panel.exe"))
     monkeypatch.setenv("PATH", str(stub_dir))
-    monkeypatch.setattr(builder, "_python_works", lambda path: False)
+    monkeypatch.setattr(builder, "_py_launcher_candidates", lambda: [])
+    monkeypatch.setattr(builder, "_registry_python_candidates", lambda: [])
+    monkeypatch.setattr(builder, "_common_python_candidates", lambda: [])
+    tried: list[str] = []
+
+    def fake_works(path: str) -> bool:
+        tried.append(path)
+        return False
+
+    monkeypatch.setattr(builder, "_python_works", fake_works)
     assert builder._launcher_python() == ""
+    assert str(stub) not in tried
+
+
+def test_python_candidates_finds_common_windows_install_dir(tmp_path, monkeypatch):
+    if os.name != "nt":
+        pytest.skip("Windows-only install discovery")
+    local = tmp_path / "LocalAppData"
+    python_dir = local / "Programs" / "Python" / "Python312"
+    python_dir.mkdir(parents=True)
+    exe = python_dir / "python.exe"
+    exe.write_text("real", encoding="utf-8")
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "PF"))
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "PF86"))
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(builder.sys, "executable", str(tmp_path / "llama-panel.exe"))
+    monkeypatch.setattr(builder, "_py_launcher_candidates", lambda: [])
+    monkeypatch.setattr(builder, "_registry_python_candidates", lambda: [])
+    candidates = builder._python_candidates()
+    assert str(exe) in candidates
+
+
+def test_py_launcher_candidates_parses_py_minus_zero_p_and_skips_windowsapps(tmp_path, monkeypatch):
+    if os.name != "nt":
+        pytest.skip("Windows-only py launcher discovery")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    py_exe = fake_bin / "py.exe"
+    py_exe.write_text("", encoding="utf-8")
+    stub_bin = tmp_path / "WindowsApps"
+    stub_bin.mkdir()
+    (stub_bin / "py.exe").write_text("", encoding="utf-8")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(stub_bin), str(fake_bin)]))
+    monkeypatch.setenv("WINDIR", str(tmp_path / "NoWindows"))
+    monkeypatch.setattr(
+        builder,
+        "capture",
+        lambda cmd, timeout=5: (
+            0,
+            " -V:3.12 *        C:\\Users\\me\\Python312\\python.exe\n"
+            " -V:3.11          C:\\Python311\\python.exe\n",
+        ),
+    )
+    assert builder._py_launcher_candidates() == [
+        "C:\\Users\\me\\Python312\\python.exe",
+        "C:\\Python311\\python.exe",
+    ]
 
 
 def test_python_works_accepts_real_interpreter():

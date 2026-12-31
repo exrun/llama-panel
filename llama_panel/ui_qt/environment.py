@@ -33,8 +33,19 @@ class EnvironmentPage(QWidget):
         entries = toolchain.status(self.win.info)
         by_id = {entry["id"]: entry for entry in entries}
         base = [by_id[key] for key in ("git", "cmake", "compiler") if key in by_id]
-        gpu = [entry for entry in entries if not entry["required"] and entry["applicable"]]
-        missing_base = [entry for entry in base if not entry["ok"]]
+        ninja = by_id.get("ninja")
+        if ninja is not None and (ninja.get("applicable") or ninja.get("ok")):
+            base.insert(2, ninja)
+        shown_ids = {entry["id"] for entry in base}
+        gpu = [
+            entry
+            for entry in entries
+            if entry["id"] not in shown_ids
+            and entry["id"] != "ninja"
+            and not entry["required"]
+            and entry["applicable"]
+        ]
+        missing_base = [entry for entry in base if entry["required"] and not entry["ok"]]
 
         self.body_layout.addWidget(
             widgets.page_header(
@@ -53,12 +64,37 @@ class EnvironmentPage(QWidget):
             label = widgets.dim(line, wrap=True, selectable=True)
             label.setMinimumWidth(420)
             summary_card.layout().addWidget(label)
+        info = self.win.info or {}
+        disk_entries = info.get("disk_paths") or (info.get("disk") or {}).get("paths") or []
+        low_disks = []
+        for item in disk_entries:
+            try:
+                free_gib = float(item.get("free_gib", 100))
+            except (TypeError, ValueError):
+                continue
+            if free_gib < 3.0:
+                low_disks.append((item, free_gib))
+        if low_disks:
+            description = "、".join(
+                f"{item.get('path') or item.get('kind', '')}（{free_gib} GiB）"
+                for item, free_gib in low_disks
+            )
+            summary_card.layout().addWidget(
+                widgets.label(
+                    f"磁盘可用空间不足：{description}；编译至少需要 3 GiB 可用空间。",
+                    "warnText",
+                    wrap=True,
+                )
+            )
         self.body_layout.addWidget(summary_card)
 
         base_card = widgets.card(spacing=6)
         base_card.layout().addWidget(widgets.heading("基础编译工具"))
         base_card.layout().addWidget(
-            widgets.dim("编译任意后端都需要 Git、CMake 和 C/C++ 编译器。", wrap=True)
+            widgets.dim(
+                "编译任意后端都需要 Git、CMake 和 C/C++ 编译器；Windows 上使用 HIP 后端还需要 Ninja 生成器。",
+                wrap=True,
+            )
         )
         for entry in base:
             base_card.layout().addWidget(widgets.hline())
@@ -85,12 +121,14 @@ class EnvironmentPage(QWidget):
         note.layout().addWidget(widgets.heading("安装与验证说明"))
         note.layout().addWidget(
             widgets.dim(
-                "• 面板会实际运行每个工具（如 cmake --version、nvcc --version、cl.exe）并检查关键文件，"
+                "• 面板会实际运行每个工具（如 cmake --version、ninja --version、nvcc --version、cl.exe）并检查关键文件，"
                 "确认环境「已安装且可用」；目录存在但无法运行或文件不完整的安装会标记为「不完整」。\n"
                 "• 未安装：点「一键安装 / 安装」自动下载配置；不完整或不可用：点「清理并重装」，面板会先清理残余文件与缓存，再完整重装并重新验证。\n"
-                "• 面板自己安装的 CMake / MinGit 可点「删除」移除，删除后该环境回到「未安装」，可重新一键安装；"
+                "• 已安装但版本/硬件组合不兼容（例如 CUDA 与当前 Visual Studio 生成器不匹配、ROCm 与显卡不匹配）"
+                "会标记为「不兼容」，点「查看修复方法」按建议升级或切换版本/生成器。\n"
+                "• 面板自己安装的 CMake / Ninja / MinGit 可点「删除」移除，删除后该环境回到「未安装」，可重新一键安装；"
                 "系统级安装（如 MSVC、CUDA、系统 Git）请用系统卸载工具卸载后点「重新检测」，或直接「清理并重装」覆盖修复。\n"
-                "• 自动安装需要联网，下载大小因工具而异（CMake 约 55–90 MB，MSVC Build Tools 约 4–8 GB，CUDA 约 3–4 GB）；"
+                "• 自动安装需要联网，下载大小因工具而异（CMake 约 55–90 MB，Ninja 约 2 MB，MSVC Build Tools 约 4–8 GB，CUDA 约 3–4 GB）；"
                 "Windows 安装 MSVC / CUDA / Vulkan SDK 时会弹出管理员权限确认（UAC）。\n"
                 "• 工具安装完成后会自动重新检测并验证可用性；如果通过 winget / 包管理器安装后没识别到，点「重新检测」即可。",
                 wrap=True,
@@ -179,6 +217,28 @@ class EnvironmentPage(QWidget):
                 )
         elif state == toolchain.STATE_UNAVAILABLE:
             layout.addWidget(widgets.pill("不适用", "neutral"), 0, Qt.AlignmentFlag.AlignVCenter)
+        elif state == toolchain.STATE_INCOMPATIBLE:
+            kind = "err" if entry["required"] else "warn"
+            layout.addWidget(widgets.pill("不兼容", kind), 0, Qt.AlignmentFlag.AlignVCenter)
+            layout.addWidget(
+                widgets.button(
+                    "查看修复方法",
+                    "primary",
+                    lambda: self._show_fix(entry),
+                ),
+                0,
+                Qt.AlignmentFlag.AlignVCenter,
+            )
+            if entry.get("removable"):
+                layout.addWidget(
+                    widgets.button(
+                        "删除",
+                        tooltip="删除面板管理的安装文件，删除后回到「未安装」，可重新一键安装",
+                        on_click=lambda: self._remove(entry),
+                    ),
+                    0,
+                    Qt.AlignmentFlag.AlignVCenter,
+                )
         elif state == toolchain.STATE_BROKEN:
             kind = "err" if entry["required"] else "warn"
             layout.addWidget(widgets.pill("不完整", kind), 0, Qt.AlignmentFlag.AlignVCenter)
@@ -307,6 +367,19 @@ class EnvironmentPage(QWidget):
 
     def _show_hint(self, entry: dict) -> None:
         dialogs.alert(self.win, f"安装 {entry['label']}", entry.get("install_hint", ""), "info")
+
+    def _show_fix(self, entry: dict) -> None:
+        lines = [f"{entry['label']} 当前与系统环境不兼容。"]
+        reason = entry.get("missing_detail") or "；".join(entry.get("problems") or [])
+        if reason:
+            lines.append(f"原因：{reason}")
+        recommendation = entry.get("recommendation") or ""
+        fix = entry.get("fix_action") or recommendation
+        if fix:
+            lines.append(f"修复建议：{fix}")
+        if recommendation and recommendation != fix:
+            lines.append(f"适配建议：{recommendation}")
+        dialogs.alert(self.win, f"{entry['label']} 不兼容", "\n\n".join(lines), "warning")
 
     def _redetect(self) -> None:
         self.win.redetect()

@@ -50,10 +50,51 @@ exe = EXE(
     **exe_kwargs,
 )
 
+# Bundled gfx803 compiler launcher (console helper next to the GUI executable).  It shares
+# the main onedir `_internal/` tree via the single COLLECT below, so the frozen runtime loads
+# `llama_panel/data/hip_legacy_compile.py` from the data files collected with the GUI.  Each
+# EXE carries its own bootstrap PYZ; binary/data dependencies are merged by COLLECT.
+hip = Analysis(
+    [str(ROOT / "packaging" / "hip_launcher_entry.py")],
+    pathex=[str(ROOT)],
+    binaries=[],
+    datas=[],
+    hiddenimports=[],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=["tkinter", "gi", "PyQt5", "PyQt6"],
+    noarchive=False,
+)
+
+hip_pyz = PYZ(hip.pure)
+
+hip_exe = EXE(
+    hip_pyz,
+    hip.scripts,
+    [],
+    exclude_binaries=True,
+    name="llama-panel-hip-launcher",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=True,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    **exe_kwargs,
+)
+
 coll = COLLECT(
     exe,
     a.binaries,
     a.datas,
+    hip_exe,
+    hip.binaries,
+    hip.datas,
     strip=False,
     upx=False,
     upx_exclude=[],

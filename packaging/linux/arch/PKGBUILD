@@ -1,6 +1,6 @@
 # Maintainer: exrun <exrun@users.noreply.github.com>
 pkgname=llama-panel
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Desktop manager for llama.cpp repositories, builds, models and presets"
 arch=('any')

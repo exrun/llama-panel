@@ -15,7 +15,16 @@ import subprocess
 import threading
 from pathlib import Path
 
-from .base import Platform, _list_dir_safe, first_line, is_dir_safe, is_file_safe, run, version_numbers
+from .base import (
+    Platform,
+    _list_dir_safe,
+    first_line,
+    is_dir_safe,
+    is_file_safe,
+    is_store_stub_path,
+    run,
+    version_numbers,
+)
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -64,6 +73,134 @@ def visual_studio_generators(versions: list[str]) -> list[str]:
 
 def _powershell(command: str, timeout: float = 10) -> tuple[int, str]:
     return run(["powershell", "-NoProfile", "-Command", command], timeout)
+
+
+def _registry_sdk_roots() -> list[str]:
+    """Windows 10/11 SDK roots recorded by the SDK installer (KitsRoot10/InstallationFolder)."""
+    if os.name != "nt":
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    locations = (
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Microsoft SDKs\Windows\v10.0"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Microsoft SDKs\Windows\v10.0"),
+        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Microsoft SDKs\Windows\v10.0"),
+    )
+    roots: list[str] = []
+    for hive, subkey in locations:
+        for value_name in ("KitsRoot10", "InstallationFolder"):
+            try:
+                with winreg.OpenKey(hive, subkey) as key:
+                    value, _kind = winreg.QueryValueEx(key, value_name)
+            except OSError:
+                continue
+            text = os.path.expandvars(str(value or "")).strip()
+            if text:
+                roots.append(text)
+    return roots
+
+
+def windows_sdk_roots() -> list[Path]:
+    """Candidate Windows SDK roots in priority order (env, registry, Program Files)."""
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def add(value) -> None:
+        if not value:
+            return
+        path = Path(os.path.expandvars(str(value)))
+        key = os.path.normcase(str(path).rstrip("\\/"))
+        if key in seen:
+            return
+        seen.add(key)
+        roots.append(path)
+
+    for env_name in ("WindowsSdkDir", "WindowsSdkDir_10"):
+        add(os.environ.get(env_name))
+    for value in _registry_sdk_roots():
+        add(value)
+    for env_name in ("ProgramFiles(x86)", "ProgramFiles"):
+        base = os.environ.get(env_name)
+        if base:
+            add(Path(base) / "Windows Kits" / "10")
+    return roots
+
+
+def probe_windows_sdk(roots: list[Path] | None = None, arch: str = "x64") -> dict:
+    """Probe a Windows 10/11 SDK for headers, import libraries and mt.exe/rc.exe.
+
+    Layout checked under a kit root (e.g. ``C:\\Program Files (x86)\\Windows Kits\\10``):
+    ``Include/<ver>/um/windows.h``, ``Lib/<ver>/um/<arch>/kernel32.lib`` and
+    ``bin/<ver>/<arch>/mt.exe`` (rc.exe is accepted as the manifest/resource tool fallback).
+    """
+    empty = {
+        "ok": False,
+        "version": "",
+        "root": "",
+        "include_ok": False,
+        "lib_ok": False,
+        "mt_ok": False,
+        "mt_path": "",
+        "missing": [],
+    }
+    candidates = list(roots) if roots is not None else windows_sdk_roots()
+    best: dict | None = None
+    saw_root = False
+    for root in candidates:
+        root = Path(root)
+        if not is_dir_safe(root):
+            continue
+        saw_root = True
+        include_root = root / "Include"
+        versions = [child for child in _list_dir_safe(include_root) if is_dir_safe(child)]
+        versions.sort(key=lambda path: version_numbers(path.name), reverse=True)
+        if not versions:
+            if best is None or len(best.get("missing", [])) > 1:
+                best = {
+                    **empty,
+                    "root": str(root),
+                    "missing": [f"Include\\<ver>（{include_root} 下没有 SDK 版本目录）"],
+                }
+            continue
+        for version_dir in versions:
+            version = version_dir.name
+            include_ok = is_file_safe(version_dir / "um" / "windows.h")
+            lib_ok = is_file_safe(root / "Lib" / version / "um" / arch / "kernel32.lib")
+            bin_dir = root / "bin" / version / arch
+            mt = bin_dir / "mt.exe"
+            rc = bin_dir / "rc.exe"
+            mt_exe_ok = is_file_safe(mt)
+            rc_ok = is_file_safe(rc)
+            mt_ok = mt_exe_ok or rc_ok
+            mt_path = str(mt) if mt_exe_ok else (str(rc) if rc_ok else "")
+            missing: list[str] = []
+            if not include_ok:
+                missing.append(f"Include\\{version}\\um\\windows.h")
+            if not lib_ok:
+                missing.append(f"Lib\\{version}\\um\\{arch}\\kernel32.lib")
+            if not mt_ok:
+                missing.append(f"bin\\{version}\\{arch}\\mt.exe")
+            entry = {
+                "ok": not missing,
+                "version": version,
+                "root": str(root),
+                "include_ok": include_ok,
+                "lib_ok": lib_ok,
+                "mt_ok": mt_ok,
+                "mt_path": mt_path,
+                "missing": missing,
+            }
+            if entry["ok"]:
+                return entry
+            if best is None or len(entry["missing"]) < len(best.get("missing", [])):
+                best = entry
+    if best is not None:
+        return best
+    if not saw_root:
+        return {**empty, "missing": ["Windows SDK 10（未找到 Windows Kits 10 安装目录）"]}
+    return {**empty, "missing": ["Windows SDK 10（Kits 目录缺少 Include 版本）"]}
 
 
 class WindowsPlatform(Platform):
@@ -358,7 +495,6 @@ class WindowsPlatform(Platform):
             managed / "git" / "cmd",
             managed / "git" / "bin",
             managed / "ninja",
-            local / "Microsoft" / "WindowsApps",
             program_files / "CMake" / "bin",
             program_files_x86 / "CMake" / "bin",
             local / "Programs" / "CMake" / "bin",
@@ -386,7 +522,13 @@ class WindowsPlatform(Platform):
         parts = [str(p) for p in extra if is_dir_safe(p)]
         parts.extend(self._registry_path_entries())
         parts.extend(current.split(os.pathsep))
+        # WindowsApps holds Microsoft Store aliases (python/python3/... stubs). Keep it only as a
+        # last resort instead of letting it shadow real tools earlier on PATH.
+        store_dir = local / "Microsoft" / "WindowsApps"
+        if is_dir_safe(store_dir):
+            parts.append(str(store_dir))
         merged: list[str] = []
+        deferred_store: list[str] = []
         seen: set[str] = set()
         for part in parts:
             if not part:
@@ -395,7 +537,11 @@ class WindowsPlatform(Platform):
             if key in seen:
                 continue
             seen.add(key)
-            merged.append(part)
+            if is_store_stub_path(part):
+                deferred_store.append(part)
+            else:
+                merged.append(part)
+        merged.extend(deferred_store)
         if merged:
             os.environ["PATH"] = os.pathsep.join(merged)
 
@@ -419,6 +565,15 @@ class WindowsPlatform(Platform):
             "generators": [],
             "ok": False,
             "error": "",
+            "link_ok": False,
+            "link_path": "",
+            "sdk_ok": False,
+            "sdk_version": "",
+            "sdk_root": "",
+            "sdk_missing": [],
+            "mt_ok": False,
+            "mt_path": "",
+            "complete": False,
         }
         if not vswhere:
             return info
@@ -432,11 +587,21 @@ class WindowsPlatform(Platform):
         except OSError:
             candidates = []
         info["install_path"] = install_path
+        sdk = probe_windows_sdk()
+        info["sdk_ok"] = bool(sdk["ok"])
+        info["sdk_version"] = str(sdk["version"])
+        info["sdk_root"] = str(sdk["root"])
+        info["sdk_missing"] = list(sdk["missing"])
+        info["mt_ok"] = bool(sdk["mt_ok"])
+        info["mt_path"] = str(sdk["mt_path"])
         if candidates:
             cl = candidates[-1]
             toolset = cl.parents[3]
             info["path"] = str(cl)
             info["version"] = toolset.name
+            link = cl.parent / "link.exe"
+            info["link_ok"] = is_file_safe(link)
+            info["link_path"] = str(link) if info["link_ok"] else ""
             # Verify the compiler actually runs and the C++ headers exist: a partial Build
             # Tools install can leave cl.exe behind while still being unusable. `cl.exe` prints
             # its banner to stderr and localized usage text to stdout, and may exit non-zero
@@ -456,6 +621,7 @@ class WindowsPlatform(Platform):
                 info["error"] = "缺少 MSVC 头文件 vcruntime.h（C++ 工具链不完整）"
             else:
                 info["ok"] = True
+            info["complete"] = bool(info["ok"] and info["link_ok"] and info["sdk_ok"] and info["mt_ok"])
         else:
             info["path"] = install_path
             info["error"] = "未找到 cl.exe（C++ 工具链不完整）"

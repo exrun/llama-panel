@@ -121,6 +121,102 @@ def test_windows_path_refresh_ignores_untrusted_mount_points(clean_dir_env, tmp_
     assert "msvc" in tools and "vswhere" in tools
 
 
+def test_windows_refresh_path_defers_windowsapps(clean_dir_env, tmp_path, monkeypatch):
+    _set_home(monkeypatch, tmp_path)
+    local = tmp_path / "local"
+    winapps = local / "Microsoft" / "WindowsApps"
+    winapps.mkdir(parents=True)
+    managed_bin = local / "llama-panel" / "tools" / "cmake" / "bin"
+    managed_bin.mkdir(parents=True)
+    extra_dir = tmp_path / "extra-bin"
+    extra_dir.mkdir()
+    clean_dir_env.setenv("LOCALAPPDATA", str(local))
+    clean_dir_env.setenv("ProgramFiles", str(tmp_path / "pf"))
+    clean_dir_env.setenv("ProgramFiles(x86)", str(tmp_path / "pf86"))
+    clean_dir_env.setenv("PATH", os.pathsep.join([str(winapps), str(extra_dir)]))
+    platform = WindowsPlatform()
+    monkeypatch.setattr(platform, "_registry_path_entries", lambda: [str(winapps)])
+    platform._refresh_environment_path()
+    parts = os.environ["PATH"].split(os.pathsep)
+    assert parts.count(str(winapps)) == 1
+    assert parts[-1] == str(winapps)
+    assert parts.index(str(extra_dir)) < parts.index(str(winapps))
+    assert parts.index(str(managed_bin)) < parts.index(str(winapps))
+
+
+def test_which_all_returns_candidates_in_path_order(monkeypatch, tmp_path):
+    stub_dir = tmp_path / "Microsoft" / "WindowsApps"
+    real_dir = tmp_path / "real-bin"
+    stub_dir.mkdir(parents=True)
+    real_dir.mkdir()
+    suffix = ".exe" if os.name == "nt" else ""
+    stub = stub_dir / f"lp-probe-tool{suffix}"
+    real = real_dir / f"lp-probe-tool{suffix}"
+    for path in (stub, real):
+        path.write_text("", encoding="utf-8")
+        if os.name != "nt":
+            path.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(stub_dir), str(tmp_path), str(real_dir)]))
+    found = base.which_all("lp-probe-tool")
+    assert [os.path.normcase(path) for path in found] == [
+        os.path.normcase(str(stub)),
+        os.path.normcase(str(real)),
+    ]
+    assert base.is_store_stub_path(str(stub)) is True
+    assert base.is_store_stub_path(str(real)) is False
+
+
+def test_tools_skips_store_stub_and_uses_next_candidate(monkeypatch, tmp_path):
+    stub_dir = tmp_path / "Microsoft" / "WindowsApps"
+    real_dir = tmp_path / "real-python"
+    stub_dir.mkdir(parents=True)
+    real_dir.mkdir()
+    suffix = ".exe" if os.name == "nt" else ""
+    stub = stub_dir / f"python3{suffix}"
+    real = real_dir / f"python3{suffix}"
+    for path in (stub, real):
+        path.write_text("", encoding="utf-8")
+        if os.name != "nt":
+            path.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(stub_dir), str(tmp_path), str(real_dir)]))
+    calls = []
+
+    def fake_run(cmd, timeout=10, env=None):
+        calls.append(str(cmd[0]))
+        if os.path.normcase(str(cmd[0])) == os.path.normcase(str(real)):
+            return 0, "Python 3.12.4\n"
+        return 127, "command not found"
+
+    monkeypatch.setattr(base, "run", fake_run)
+    tools = base.Platform().tools()
+    assert os.path.normcase(tools["python3"]["path"]) == os.path.normcase(str(real))
+    assert tools["python3"]["ok"] is True
+    assert tools["python3"]["version"] == "Python 3.12.4"
+    assert all(os.path.normcase(call) != os.path.normcase(str(stub)) for call in calls)
+
+
+def test_tools_ninja_requires_version_output(monkeypatch, tmp_path):
+    exe = tmp_path / ("ninja.exe" if os.name == "nt" else "ninja")
+    exe.write_text("", encoding="utf-8")
+    monkeypatch.setattr(base.shutil, "which", lambda name: str(exe) if name == "ninja" else None)
+    output = {"text": "not a version"}
+
+    def fake_run(cmd, timeout=10, env=None):
+        if os.path.normcase(str(cmd[0])) == os.path.normcase(str(exe)):
+            return 0, output["text"]
+        return 127, ""
+
+    monkeypatch.setattr(base, "run", fake_run)
+    bad = base.Platform().tools()["ninja"]
+    assert bad["ok"] is False
+    assert "输出异常" in bad["error"]
+
+    output["text"] = "1.13.1\n"
+    good = base.Platform().tools()["ninja"]
+    assert good["ok"] is True
+    assert good["version"] == "1.13.1"
+
+
 def test_windows_probe_msvc_finds_cl(monkeypatch, tmp_path):
     install = tmp_path / "VS"
     cl = install / "VC" / "Tools" / "MSVC" / "14.44.35207" / "bin" / "Hostx64" / "x64" / "cl.exe"
@@ -802,3 +898,242 @@ def test_msvc_version_from_output_variants():
     )
     assert msvc_version_from_output("Microsoft (R) C/C++ 优化编译器 19.44.35207 for x64") == "19.44.35207"
     assert msvc_version_from_output("fatal error: cannot find cl.exe") == ""
+
+
+def _make_windows_sdk(root: Path, version: str = "10.0.26100.0", *, lib: bool = True) -> Path:
+    (root / "Include" / version / "um").mkdir(parents=True)
+    (root / "Include" / version / "um" / "windows.h").write_text("", encoding="utf-8")
+    if lib:
+        lib_dir = root / "Lib" / version / "um" / "x64"
+        lib_dir.mkdir(parents=True)
+        (lib_dir / "kernel32.lib").write_text("", encoding="utf-8")
+    bin_dir = root / "bin" / version / "x64"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "mt.exe").write_text("", encoding="utf-8")
+    return root
+
+
+def test_windows_sdk_probe_checks_headers_libs_and_tools(tmp_path):
+    from llama_panel.platform import windows as windows_mod
+
+    kit = _make_windows_sdk(tmp_path / "Kits" / "10")
+    info = windows_mod.probe_windows_sdk(roots=[kit])
+    assert info["ok"] is True
+    assert info["version"] == "10.0.26100.0"
+    assert info["root"] == str(kit)
+    assert info["include_ok"] is True
+    assert info["lib_ok"] is True
+    assert info["mt_ok"] is True
+    assert info["mt_path"].endswith("mt.exe")
+    assert info["missing"] == []
+
+    # rc.exe is accepted when mt.exe is absent.
+    bin_dir = kit / "bin" / "10.0.26100.0" / "x64"
+    (bin_dir / "mt.exe").unlink()
+    (bin_dir / "rc.exe").write_text("", encoding="utf-8")
+    with_rc = windows_mod.probe_windows_sdk(roots=[kit])
+    assert with_rc["ok"] is True
+    assert with_rc["mt_path"].endswith("rc.exe")
+
+    # Missing manifest tools and import lib are reported individually.
+    (bin_dir / "rc.exe").unlink()
+    (kit / "Lib" / "10.0.26100.0" / "um" / "x64" / "kernel32.lib").unlink()
+    broken = windows_mod.probe_windows_sdk(roots=[kit])
+    assert broken["ok"] is False
+    assert broken["include_ok"] is True and broken["lib_ok"] is False
+    assert any("kernel32.lib" in item for item in broken["missing"])
+    assert any("mt.exe" in item for item in broken["missing"])
+
+    missing = windows_mod.probe_windows_sdk(roots=[tmp_path / "no-such-kit"])
+    assert missing["ok"] is False
+    assert missing["missing"]
+
+
+def test_windows_sdk_roots_prefers_env_then_program_files(tmp_path, monkeypatch):
+    from llama_panel.platform import windows as windows_mod
+
+    env_root = tmp_path / "env-kit"
+    env_root.mkdir()
+    pf = tmp_path / "pf"
+    pf86 = tmp_path / "pf86"
+    (pf / "Windows Kits" / "10").mkdir(parents=True)
+    (pf86 / "Windows Kits" / "10").mkdir(parents=True)
+    monkeypatch.setenv("WindowsSdkDir", str(env_root))
+    monkeypatch.delenv("WindowsSdkDir_10", raising=False)
+    monkeypatch.setenv("ProgramFiles", str(pf))
+    monkeypatch.setenv("ProgramFiles(x86)", str(pf86))
+    monkeypatch.setattr(windows_mod, "_registry_sdk_roots", lambda: [str(tmp_path / "registry-kit")])
+    roots = windows_mod.windows_sdk_roots()
+    assert roots[0] == env_root
+    assert tmp_path / "registry-kit" in roots
+    assert (pf86 / "Windows Kits" / "10") in roots
+    assert (pf / "Windows Kits" / "10") in roots
+
+
+def test_windows_probe_msvc_reports_link_and_sdk_state(monkeypatch, tmp_path):
+    from llama_panel.platform import windows as windows_mod
+
+    install = tmp_path / "VS"
+    toolset = install / "VC" / "Tools" / "MSVC" / "14.44.35207"
+    cl = toolset / "bin" / "Hostx64" / "x64" / "cl.exe"
+    cl.parent.mkdir(parents=True)
+    cl.write_text("", encoding="utf-8")
+    (cl.parent / "link.exe").write_text("", encoding="utf-8")
+    (toolset / "include").mkdir(parents=True)
+    (toolset / "include" / "vcruntime.h").write_text("", encoding="utf-8")
+    kit = _make_windows_sdk(tmp_path / "Kits" / "10")
+
+    def fake_run(cmd, timeout=10, env=None):
+        if cmd[0] != "vswhere.exe":
+            return 0, "Microsoft (R) C/C++ Optimizing Compiler Version 19.44.35207 for x64\n"
+        if "installationVersion" in cmd:
+            return 0, "17.14.37411.7\n"
+        return 0, str(install)
+
+    monkeypatch.setattr("llama_panel.platform.windows.run", fake_run)
+    monkeypatch.setattr(windows_mod, "windows_sdk_roots", lambda: [kit])
+    info = WindowsPlatform()._probe_msvc("vswhere.exe")
+    assert info["ok"] is True
+    assert info["link_ok"] is True
+    assert info["link_path"].endswith("link.exe")
+    assert info["sdk_ok"] is True
+    assert info["sdk_version"] == "10.0.26100.0"
+    assert info["sdk_missing"] == []
+    assert info["mt_ok"] is True
+    assert info["mt_path"].endswith("mt.exe")
+    assert info["complete"] is True
+
+    # cl.exe still runs, but an incomplete SDK is surfaced via sdk_ok/sdk_missing.
+    (kit / "bin" / "10.0.26100.0" / "x64" / "mt.exe").unlink()
+    incomplete = WindowsPlatform()._probe_msvc("vswhere.exe")
+    assert incomplete["ok"] is True
+    assert incomplete["sdk_ok"] is False
+    assert incomplete["mt_ok"] is False
+    assert incomplete["sdk_missing"]
+    assert incomplete["complete"] is False
+
+    # Missing link.exe next to cl.exe is flagged too.
+    (cl.parent / "link.exe").unlink()
+    no_link = WindowsPlatform()._probe_msvc("vswhere.exe")
+    assert no_link["link_ok"] is False
+    assert no_link["complete"] is False
+
+
+def _make_msstl_dir(path: Path, *, expected_clang: int | None, key_headers: bool = True) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    text = (
+        f"Unexpected compiler version, expected Clang {expected_clang}.0.0 or newer.\n"
+        if expected_clang is not None
+        else ""
+    )
+    (path / "yvals_core.h").write_text(text, encoding="utf-8")
+    if key_headers:
+        for name in ("vector", "type_traits", "string", "cstddef"):
+            (path / name).write_text("", encoding="utf-8")
+    return path
+
+
+def _isolate_msstl_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "pf"))
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "pf86"))
+    monkeypatch.setenv("SystemDrive", str(tmp_path / "sysdrive"))
+    monkeypatch.delenv("LLAMA_PANEL_MSSTL_DIR", raising=False)
+
+
+def test_msstl_discovers_installed_vs_toolset_and_prefers_it(tmp_path, monkeypatch):
+    _isolate_msstl_env(monkeypatch, tmp_path)
+    vs_include = _make_msstl_dir(
+        tmp_path
+        / "pf"
+        / "Microsoft Visual Studio"
+        / "2022"
+        / "BuildTools"
+        / "VC"
+        / "Tools"
+        / "MSVC"
+        / "14.44.35207"
+        / "include",
+        expected_clang=17,
+    )
+    # Newer VS 2026 headers require Clang 20 and must not shadow the compatible VS 2022 tree.
+    _make_msstl_dir(
+        tmp_path
+        / "pf"
+        / "Microsoft Visual Studio"
+        / "2026"
+        / "Community"
+        / "VC"
+        / "Tools"
+        / "MSVC"
+        / "14.50.36000"
+        / "include",
+        expected_clang=20,
+    )
+    tools_stl = _make_msstl_dir(
+        tmp_path / "sysdrive" / "Tools" / "MSSTL-14.40",
+        expected_clang=17,
+    )
+    assert base._find_compat_stl(17) == str(vs_include)
+    # With no VS candidate the Tools drop is used.
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "pf-empty"))
+    assert base._find_compat_stl(17) == str(tools_stl)
+    # Explicit environment override still wins over both.
+    override = _make_msstl_dir(tmp_path / "custom-stl", expected_clang=17)
+    monkeypatch.setenv("LLAMA_PANEL_MSSTL_DIR", str(override))
+    assert base._find_compat_stl(17) == str(override)
+
+
+def test_msstl_skips_vs_shell_with_only_yvals_and_uses_version_heuristic(tmp_path, monkeypatch):
+    _isolate_msstl_env(monkeypatch, tmp_path)
+    shell_include = _make_msstl_dir(
+        tmp_path
+        / "pf"
+        / "Microsoft Visual Studio"
+        / "2022"
+        / "BuildTools"
+        / "VC"
+        / "Tools"
+        / "MSVC"
+        / "14.40.33807"
+        / "include",
+        expected_clang=17,
+        key_headers=False,
+    )
+    assert base._find_compat_stl(17) == ""
+
+    # Add the key headers -> auto-discovery accepts it.
+    for name in ("vector", "type_traits", "string", "cstddef"):
+        (shell_include / name).write_text("", encoding="utf-8")
+    assert base._find_compat_stl(17) == str(shell_include)
+
+    # Headers without an explicit Clang marker use the toolset version heuristic.
+    heuristic = _make_msstl_dir(
+        tmp_path
+        / "pf"
+        / "Microsoft Visual Studio"
+        / "2022"
+        / "Community"
+        / "VC"
+        / "Tools"
+        / "MSVC"
+        / "14.46.35207"
+        / "include",
+        expected_clang=None,
+    )
+    assert base._msstl_compatible(heuristic, 17) is True
+    assert base._msstl_compatible(heuristic, 16) is False
+    newer = _make_msstl_dir(
+        tmp_path
+        / "pf"
+        / "Microsoft Visual Studio"
+        / "2026"
+        / "Community"
+        / "VC"
+        / "Tools"
+        / "MSVC"
+        / "14.51.36231"
+        / "include",
+        expected_clang=None,
+    )
+    assert base._msstl_compatible(newer, 19) is False
+    assert base._msstl_compatible(newer, 20) is True

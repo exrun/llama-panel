@@ -192,6 +192,15 @@ def test_repos_page_download_official_left_of_add(qapp, tmp_path):
         win.close()
 
 
+def _card_texts(page) -> list[list[str]]:
+    cards = []
+    for index in range(page.body_layout.count()):
+        widget = page.body_layout.itemAt(index).widget()
+        if widget is not None:
+            cards.append(_collect_texts(widget))
+    return cards
+
+
 def test_environment_page_lists_tools_and_install_buttons(qapp, tmp_path):
     cfg, *_ = _make_cfg(tmp_path)
     win = _make_window(qapp, cfg)
@@ -865,6 +874,104 @@ def test_environment_page_shows_gpu_aware_rocm_recommendation(qapp, tmp_path):
         win.close()
 
 
+def test_environment_page_groups_ninja_as_base_build_tool(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QPushButton
+
+    from llama_panel.ui_qt import environment as env_ui
+
+    cfg, *_ = _make_cfg(tmp_path)
+    win = _make_window(qapp, cfg)
+    try:
+        info = dict(INFO)
+        info["platform"] = "windows"
+        info["tools"] = {
+            "git": {"path": "C:/git.exe", "version": "git version 2.43", "ok": True},
+            "cmake": {"path": "C:/cmake.exe", "version": "cmake version 4.5.2", "ok": True},
+            "msvc": {"path": "C:/cl.exe", "version": "19.51", "ok": True},
+        }
+        win.info = info
+        page = win.pages["environment"]
+        page.refresh()
+        cards = _card_texts(page)
+        base_card = next(texts for texts in cards if "基础编译工具" in texts)
+        gpu_card = next(texts for texts in cards if "GPU 后端工具（可选）" in texts)
+        assert "Ninja" in base_card
+        assert "Ninja" not in gpu_card
+        assert "未安装" in base_card
+        assert "一键安装" in base_card
+
+        calls = []
+        monkeypatch.setattr(env_ui.dialogs, "confirm", lambda *a, **k: True)
+        monkeypatch.setattr(win, "install_tools", lambda ids: calls.append(ids))
+        button = next(b for b in page.findChildren(QPushButton) if b.text() == "一键安装")
+        button.click()
+        assert calls == [["ninja"]]
+    finally:
+        win.close()
+
+
+def test_environment_page_renders_incompatible_state_and_fix(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QPushButton
+
+    from llama_panel.ui_qt import environment as env_ui
+
+    cfg, *_ = _make_cfg(tmp_path)
+    win = _make_window(qapp, cfg)
+    try:
+        info = dict(INFO)
+        info["platform"] = "windows"
+        info["gpus"] = [{"vendor": "nvidia", "name": "GeForce RTX 3060", "arch": "86"}]
+        info["cuda"] = {
+            "installed": True,
+            "detected": True,
+            "version": "13.1",
+            "arch": "86",
+            "nvcc": "C:/CUDA/v13.1/bin/nvcc.exe",
+            "path": "C:/CUDA/v13.1",
+            "error": "",
+        }
+        info["rocm"] = {}
+        info["vulkan"] = {}
+        info["tools"] = {
+            "git": {"path": "C:/git.exe", "version": "git version 2.43", "ok": True},
+            "cmake": {"path": "C:/cmake.exe", "version": "cmake version 4.5.2", "ok": True},
+            "msvc": {
+                "path": "C:/cl.exe",
+                "version": "19.51",
+                "ok": True,
+                "install_path": "",
+                "generator": "Visual Studio 18 2026",
+                "generators": ["Visual Studio 18 2026"],
+            },
+        }
+        win.info = info
+        page = win.pages["environment"]
+        page.refresh()
+        texts = _collect_texts(page)
+        assert "不兼容" in texts
+        assert "查看修复方法" in texts
+        assert any("13.2" in text for text in texts)
+
+        button = next(b for b in page.findChildren(QPushButton) if b.text() == "查看修复方法")
+        row_texts = _collect_texts(button.parentWidget())
+        assert "CUDA Toolkit" in row_texts
+        assert "不兼容" in row_texts
+        assert any("13.2" in text for text in row_texts)
+
+        alerts = []
+        monkeypatch.setattr(
+            env_ui.dialogs,
+            "alert",
+            lambda parent, heading, body="", level="info": alerts.append((heading, body, level)),
+        )
+        button.click()
+        assert alerts and "CUDA Toolkit" in alerts[0][0]
+        assert "13.2" in alerts[0][1]
+        assert alerts[0][2] == "warning"
+    finally:
+        win.close()
+
+
 def test_describe_env_entry_includes_rocm_recommendation(qapp):
     from llama_panel.ui_qt.window import MainWindow
 
@@ -887,3 +994,73 @@ def test_describe_env_entry_includes_rocm_recommendation(qapp):
         }
     )
     assert "不完整/不可用" in broken and "6.4" in broken and "适配建议" in broken
+
+
+def test_environment_page_shows_msvc_sdk_gap_and_rocm_stl_hint(qapp, tmp_path):
+    cfg, *_ = _make_cfg(tmp_path)
+    win = _make_window(qapp, cfg)
+    try:
+        info = dict(INFO)
+        info["platform"] = "windows"
+        info["gpus"] = [{"vendor": "amd", "name": "AMD Radeon RX 580", "arch": "gfx803"}]
+        info["rocm"] = {
+            "installed": True,
+            "detected": True,
+            "version": "5.7.0",
+            "path": "C:/AMD/ROCm/5.7",
+            "hipcc": "C:/AMD/ROCm/5.7/bin/hipcc.bat",
+            "clang": "C:/AMD/ROCm/5.7/bin/clang++.exe",
+            "clang_major": 17,
+            "supports_gfx803": True,
+            "compat_stl": "",
+            "error": "",
+        }
+        info["tools"] = {
+            "git": {"path": "C:/git.exe", "version": "git version 2.43", "ok": True},
+            "cmake": {"path": "C:/cmake.exe", "version": "cmake version 4.5.2", "ok": True},
+            "msvc": {
+                "path": "C:/VS/cl.exe",
+                "version": "19.44",
+                "install_path": "C:/VS",
+                "ok": True,
+                "link_ok": True,
+                "sdk_ok": False,
+                "sdk_missing": ["Lib\\10.0.26100.0\\um\\x64\\kernel32.lib"],
+                "mt_ok": True,
+            },
+        }
+        win.info = info
+        page = win.pages["environment"]
+        page.refresh()
+        texts = _collect_texts(page)
+        assert "不完整" in texts
+        assert any("kernel32.lib" in text for text in texts)
+        assert any("MSSTL-14.40" in text or "shim" in text for text in texts)
+        assert any("ROCm / HIP SDK" in text for text in texts)
+    finally:
+        win.close()
+
+
+def test_environment_page_warns_low_disk_space(qapp, tmp_path):
+    cfg, *_ = _make_cfg(tmp_path)
+    win = _make_window(qapp, cfg)
+    try:
+        info = dict(INFO)
+        info["disk_paths"] = [
+            {"kind": "home", "path": "/home/tester", "free_gib": 1.2},
+            {"kind": "system", "path": "/", "free_gib": 50.0},
+        ]
+        info["disk"] = {
+            "home": {"path": "/home/tester", "free_gib": 1.2},
+            "paths": info["disk_paths"],
+        }
+        info["disk_free_gib"] = 1.2
+        win.info = info
+        page = win.pages["environment"]
+        page.refresh()
+        texts = _collect_texts(page)
+        assert any("磁盘可用空间不足" in text and "1.2 GiB" in text for text in texts)
+        assert any("用户目录" in text and "1.2 GiB" in text for text in texts)
+        assert any("系统盘" in text and "50.0 GiB" in text for text in texts)
+    finally:
+        win.close()

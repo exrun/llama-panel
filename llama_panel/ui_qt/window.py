@@ -468,7 +468,7 @@ class MainWindow(QMainWindow):
     def _show_task_log(self) -> None:
         job = self._banner_job
         if job:
-            dialogs.log_dialog(self, f"任务日志 · {job.title}", list(job.log))
+            dialogs.log_dialog(self, f"任务日志 · {job.title}", list(job.log), job=job)
 
     def _auto_rescan_models(self) -> None:
         self.pages["models"]._scan_all()

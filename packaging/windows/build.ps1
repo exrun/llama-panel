@@ -11,6 +11,8 @@ if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
 
 $exe = Join-Path $Root "dist\llama-panel\llama-panel.exe"
 if (-not (Test-Path $exe)) { throw "build failed: $exe not found" }
+$hipLauncher = Join-Path $Root "dist\llama-panel\llama-panel-hip-launcher.exe"
+if (-not (Test-Path $hipLauncher)) { throw "build failed: $hipLauncher not found" }
 
 # Headless smoke test (renders every page to PNG via the offscreen platform plugin).
 $selftestOut = Join-Path $Root "dist\selftest"

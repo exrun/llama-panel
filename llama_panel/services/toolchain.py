@@ -1,9 +1,9 @@
 """Compiler toolchain checks and cross-platform automatic installation.
 
 The panel can install missing build prerequisites without asking the user to type shell
-commands: portable CMake (all platforms), MinGit on Windows, MSVC Build Tools, CUDA Toolkit,
-Vulkan SDK, Linux packages via the distro package manager (pkexec/sudo) and Xcode Command
-Line Tools on macOS.
+commands: portable CMake (all platforms), portable Ninja (all platforms), MinGit on Windows,
+MSVC Build Tools, CUDA Toolkit, Vulkan SDK, Linux packages via the distro package manager
+(pkexec/sudo) and Xcode Command Line Tools on macOS.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from .tasks import Cancelled, capture, run_command
 LABELS = {
     "git": "Git",
     "cmake": "CMake",
+    "ninja": "Ninja",
     "compiler": "C/C++ 编译器",
     "cuda": "CUDA Toolkit",
     "vulkan": "Vulkan SDK",
@@ -37,6 +38,7 @@ LABELS = {
 DESCRIPTIONS = {
     "git": "克隆 llama.cpp 仓库、获取更新",
     "cmake": "生成构建文件（CMake）",
+    "ninja": "生成构建文件（Ninja；Windows HIP 构建必需）",
     "compiler": "编译 C/C++ 源码",
     "cuda": "NVIDIA 显卡加速（nvcc）",
     "vulkan": "跨厂商 GPU 加速（glslc + Vulkan SDK）",
@@ -46,11 +48,13 @@ DESCRIPTIONS = {
 STATE_READY = "ready"
 STATE_MISSING = "missing"
 STATE_BROKEN = "broken"
+STATE_INCOMPATIBLE = "incompatible"
 STATE_UNAVAILABLE = "unavailable"
 
 # Cached downloads that belong to a component (removed when cleaning up a broken install).
 DOWNLOAD_CACHE_PATTERNS = {
     "cmake": ("cmake-*.zip", "cmake-*.tar.gz"),
+    "ninja": ("ninja-*.zip",),
     "git": ("MinGit-*.zip",),
     "compiler": ("vs_BuildTools.exe",),
     "vulkan": ("vulkansdk-windows-X64-*.exe",),
@@ -61,6 +65,14 @@ CMAKE_ASSET_SUFFIX = {
     ("linux", "x86_64"): "linux-x86_64.tar.gz",
     ("linux", "aarch64"): "linux-aarch64.tar.gz",
     ("darwin", "universal"): "macos-universal.tar.gz",
+}
+
+NINJA_ASSET_SUFFIX = {
+    ("windows", "x86_64"): "ninja-win.zip",
+    ("windows", "aarch64"): "ninja-winarm64.zip",
+    ("linux", "x86_64"): "ninja-linux.zip",
+    ("linux", "aarch64"): "ninja-linux-aarch64.zip",
+    ("darwin", "universal"): "ninja-mac.zip",
 }
 
 VS_BOOTSTRAPPER_URL = "https://aka.ms/vs/17/release/vs_BuildTools.exe"
@@ -95,6 +107,23 @@ FALLBACK_RELEASES = {
                 "url": "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip",
                 "size": 0,
             }
+        ],
+    ),
+    "ninja-build/ninja": (
+        "v1.13.2",
+        [
+            {
+                "name": name,
+                "url": f"https://github.com/ninja-build/ninja/releases/download/v1.13.2/{name}",
+                "size": 0,
+            }
+            for name in (
+                "ninja-win.zip",
+                "ninja-winarm64.zip",
+                "ninja-linux.zip",
+                "ninja-linux-aarch64.zip",
+                "ninja-mac.zip",
+            )
         ],
     ),
 }
@@ -135,20 +164,24 @@ def _linux_pm() -> str:
 
 
 def _winget_path() -> str:
-    found = shutil.which("winget")
-    if found:
-        return found
+    # Prefer the canonical absolute App Installer alias location: PATH order can change and a
+    # Store stub earlier on PATH must not shadow a real winget install.
     local = os.environ.get("LOCALAPPDATA")
     if local:
         candidate = Path(local) / "Microsoft" / "WindowsApps" / "winget.exe"
         if is_file_safe(candidate):
             return str(candidate)
+    found = shutil.which("winget")
+    if found and is_file_safe(found):
+        return found
     return ""
 
 
 def _size_admin(component_id: str, key: str) -> tuple[str, bool]:
     if component_id == "cmake":
         return "约 55–90 MB", False
+    if component_id == "ninja":
+        return "约 2 MB", False
     if component_id == "git":
         if key == "windows":
             return "约 50 MB", False
@@ -180,6 +213,10 @@ def _install_support(component_id: str, key: str, info: dict) -> tuple[bool, str
     """Return (installable, manual hint)."""
     if component_id == "cmake":
         return True, ""
+    if component_id == "ninja":
+        if key in ("windows", "linux", "darwin"):
+            return True, ""
+        return False, "请从 https://github.com/ninja-build/ninja/releases 下载 Ninja"
     if component_id == "git":
         if key == "windows":
             return True, ""
@@ -250,11 +287,35 @@ def _path_exists(path: Path) -> bool:
         return False
 
 
+def _msvc_component_gaps(msvc: dict) -> list[str]:
+    """Missing MSVC sub-components reported by a real probe.
+
+    Older snapshots and test fixtures only carry cl.exe/vcruntime.h fields; absent ``link_ok``,
+    ``sdk_ok``, ``sdk_missing`` and ``mt_ok`` keys mean "not checked" rather than broken.
+    """
+    gaps: list[str] = []
+    if msvc.get("link_ok") is False:
+        gaps.append("缺少 link.exe（MSVC 链接器，应与 cl.exe 同目录）")
+    raw_missing = msvc.get("sdk_missing") or []
+    if isinstance(raw_missing, str):
+        raw_missing = [raw_missing]
+    sdk_missing = [str(item) for item in raw_missing if item]
+    if msvc.get("sdk_ok") is False or sdk_missing:
+        if sdk_missing:
+            gaps.append("Windows SDK 不完整：" + "、".join(sdk_missing))
+        else:
+            gaps.append("Windows SDK 不完整（缺少 Windows 头文件、导入库或 mt.exe）")
+    elif msvc.get("mt_ok") is False:
+        gaps.append("缺少 Windows SDK 清单工具 mt.exe")
+    return gaps
+
+
 def managed_component_paths(component_id: str) -> list[Path]:
     """Panel-owned files/directories for a component (safe to delete before reinstalling)."""
     managed = current_platform().managed_tools_dir()
     paths = {
         "cmake": [managed / "cmake", managed / ".cmake.extract"],
+        "ninja": [managed / "ninja", managed / ".ninja.extract"],
         "git": [managed / "git", managed / ".git.extract"],
     }.get(component_id, [])
     return [Path(path) for path in paths]
@@ -314,9 +375,11 @@ def _entry(
     version: str = "",
     missing_detail: str = "",
     broken: bool = False,
+    incompatible: bool = False,
     problems: list[str] | None = None,
     check: str = "",
     recommendation: str = "",
+    fix_action: str = "",
 ) -> dict:
     label = component_label(component_id, key)
     installable, install_hint = _install_support(component_id, key, info)
@@ -325,7 +388,15 @@ def _entry(
         installable, install_hint = _install_support("git", key, info)
     size, admin = _size_admin(component_id, key)
     problems = list(problems or [])
-    if ok:
+    if ok and incompatible:
+        state = STATE_INCOMPATIBLE
+        detail = path
+        if version:
+            detail = f"{detail} · {version}" if detail else version
+        reason = "；".join(problems) or missing_detail or "版本或硬件组合不兼容"
+        detail = f"{detail} · 不兼容：{reason}" if detail else f"不兼容：{reason}"
+        check = check or "兼容性检测未通过"
+    elif ok:
         state = STATE_READY
         detail = path
         if version:
@@ -355,20 +426,23 @@ def _entry(
         elif install_hint:
             detail += f" · {install_hint}"
     removable = any(_path_exists(item) for item in managed_component_paths(component_id))
+    usable = bool(ok and not incompatible)
     return {
         "id": component_id,
         "label": label,
         "description": DESCRIPTIONS.get(component_id, ""),
         "required": required,
-        "ok": bool(ok),
+        "ok": usable,
         "state": state,
         "broken": state == STATE_BROKEN,
+        "incompatible": state == STATE_INCOMPATIBLE,
         "applicable": bool(applicable),
         "path": path if ok else "",
         "version": version if ok else "",
         "detail": detail,
         "check": check,
         "recommendation": recommendation,
+        "fix_action": (fix_action or recommendation) if state == STATE_INCOMPATIBLE else "",
         "problems": problems,
         "missing_detail": missing_detail,
         "installable": bool(installable),
@@ -430,6 +504,28 @@ def status(info: dict | None = None) -> list[dict]:
         )
     )
 
+    ninja = tools.get("ninja") or {}
+    ninja_path = str(ninja.get("path", "") or "")
+    ninja_ok = _tool_usable(ninja)
+    ninja_broken = bool(ninja_path and not ninja_ok)
+    ninja_problem = str(ninja.get("error") or "ninja --version 执行失败")
+    entries.append(
+        _entry(
+            "ninja",
+            key,
+            info,
+            required=False,
+            ok=ninja_ok,
+            applicable=key == "windows" or bool(ninja_path),
+            path=ninja_path,
+            version=str(ninja.get("version", "") or ""),
+            missing_detail=ninja_problem if ninja_broken else "未安装",
+            broken=ninja_broken,
+            problems=[ninja_problem] if ninja_broken else [],
+            check="可用性检测通过（ninja --version）",
+        )
+    )
+
     compiler_problems: list[str] = []
     compiler_detected = False
     if key == "windows":
@@ -448,11 +544,22 @@ def status(info: dict | None = None) -> list[dict]:
         else:
             compiler_ok = bool(compiler_path)
             compiler_error = "MSVC 编译器无法运行"
-        compiler_detected = bool(compiler_path or msvc.get("install_path") or cl.get("path"))
+        # A working cl.exe + vcruntime.h is not enough on Windows: CMake also needs link.exe,
+        # the Windows SDK headers/import libs and mt.exe (or rc.exe). Only flags present in a
+        # real probe trigger this; legacy fixtures without those keys keep the old result.
+        msvc_detected = bool(compiler_path or msvc.get("install_path") or cl.get("path"))
+        msvc_gaps = _msvc_component_gaps(msvc) if msvc_detected else []
+        compiler_detected = msvc_detected
         compiler_missing = "未找到带 C++ 工具链的 Visual Studio / Build Tools"
+        if msvc_gaps:
+            compiler_ok = False
         if compiler_detected and not compiler_ok:
-            compiler_missing = compiler_error
-            compiler_problems = [compiler_error]
+            parts: list[str] = []
+            if not (bool(compiler_path) and bool(msvc.get("ok", cl.get("ok", True)))):
+                parts.append(compiler_error)
+            parts.extend(msvc_gaps)
+            compiler_problems = parts or [compiler_error]
+            compiler_missing = "；".join(compiler_problems)
             compiler_path = str(msvc.get("path") or cl.get("path") or msvc.get("install_path") or "")
     elif key == "darwin":
         xcode = tools.get("xcode") or {}
@@ -536,16 +643,22 @@ def status(info: dict | None = None) -> list[dict]:
         cuda_version += f" · 计算能力 {cuda['arch']}"
     elif cuda_ok and cuda_version:
         cuda_version = f"CUDA {cuda_version}"
-    cuda_problems = []
-    if not cuda_ok and cuda_detected:
-        cuda_problems = [str(cuda.get("error") or "nvcc 无法运行或版本解析失败")]
+    cuda_advice: dict = {}
     cuda_recommendation = ""
     if cuda_ok:
         # nvcc only supports a subset of MSVC versions (Visual Studio 2026 needs CUDA >= 13.2);
-        # surface the mismatch on the environment page even though nvcc itself is usable.
+        # surface the mismatch as an incompatible state instead of reporting "ready".
         cuda_advice = compat.cuda_advice(info)
         cuda_recommendation = str(cuda_advice.get("advice") or "")
+    cuda_incompatible = bool(cuda_ok and cuda_advice.get("compatible") is False)
+    cuda_problems = []
+    if cuda_incompatible:
+        cuda_problems = [str(cuda_advice.get("reason") or "CUDA 与当前 Visual Studio 生成器不兼容")]
+    elif not cuda_ok and cuda_detected:
+        cuda_problems = [str(cuda.get("error") or "nvcc 无法运行或版本解析失败")]
     cuda_check = "可用性检测通过（nvcc --version）"
+    if cuda_incompatible:
+        cuda_check = "兼容性检测未通过（CUDA 与当前 Visual Studio 生成器不兼容）"
     if cuda_recommendation:
         cuda_check += "；" + cuda_recommendation
     entries.append(
@@ -560,8 +673,10 @@ def status(info: dict | None = None) -> list[dict]:
             version=cuda_version,
             missing_detail=cuda_problems[0] if cuda_problems else "未检测到 nvcc（CUDA Toolkit）",
             broken=bool(cuda_detected and not cuda_ok),
+            incompatible=cuda_incompatible,
             problems=cuda_problems,
             recommendation=cuda_recommendation,
+            fix_action=cuda_recommendation,
             check=cuda_check,
         )
     )
@@ -571,7 +686,19 @@ def status(info: dict | None = None) -> list[dict]:
     glslc_ok = bool(glslc) and bool(vulkan.get("glslc_ok", True))
     headers = bool(vulkan.get("headers"))
     loader = bool(vulkan.get("loader"))
+    raw_icds = vulkan.get("icds")
+    icds = [str(item) for item in (raw_icds or []) if item]
+    # Linux needs at least one ICD JSON (platform.linux.vulkan() bases availability on it);
+    # Windows only checks the loader and SDK files, so its empty icds placeholder is ignored.
+    linux_icds_required = key == "linux" and raw_icds is not None
     vulkan_ok = glslc_ok and headers and loader
+    if linux_icds_required and not icds:
+        vulkan_ok = False
+    probe_available = vulkan.get("available")
+    if probe_available is False:
+        vulkan_ok = False
+    elif probe_available is True and linux_icds_required and not icds:
+        vulkan_ok = False
     vulkan_detected = bool(
         vulkan.get("detected") or glslc or vulkan.get("sdk") or headers or loader or vulkan.get("icds")
     )
@@ -584,6 +711,16 @@ def status(info: dict | None = None) -> list[dict]:
         missing_vulkan.append("Vulkan 头文件")
     if not loader:
         missing_vulkan.append("Vulkan loader")
+    if linux_icds_required and not icds:
+        missing_vulkan.append("Vulkan ICD（/usr/share/vulkan/icd.d/*.json）")
+    if not vulkan_ok and not missing_vulkan:
+        missing_vulkan.append("Vulkan 运行环境不可用（available=False）")
+    vulkan_check = "可用性检测通过（glslc 可运行 + 头文件 + loader"
+    if key == "linux":
+        vulkan_check += " + Vulkan ICD"
+    vulkan_check += "）"
+    if key == "linux" and icds:
+        vulkan_check += "；ICD：" + "、".join(icds)
     entries.append(
         _entry(
             "vulkan",
@@ -598,7 +735,7 @@ def status(info: dict | None = None) -> list[dict]:
             missing_detail="缺少 " + "、".join(missing_vulkan) if missing_vulkan else "未安装",
             broken=bool(vulkan_detected and not vulkan_ok),
             problems=missing_vulkan if vulkan_detected and not vulkan_ok else [],
-            check="可用性检测通过（glslc 可运行 + 头文件 + loader）",
+            check=vulkan_check,
         )
     )
 
@@ -607,37 +744,64 @@ def status(info: dict | None = None) -> list[dict]:
     recommendation = str(advice.get("advice") or "")
     hip_ok = bool(rocm.get("installed"))
     rocm_detected = bool(rocm.get("detected") or rocm.get("hipcc") or rocm.get("path") or rocm.get("clang"))
-    rocm_ok = hip_ok and advice.get("compatible") is not False
+    rocm_incompatible = bool(hip_ok and advice.get("compatible") is False)
     rocm_problems = []
-    if hip_ok and advice.get("compatible") is False:
+    if rocm_incompatible:
         rocm_problems = [str(advice.get("reason") or "当前 ROCm 版本与显卡不匹配")]
-    elif not rocm_ok and rocm_detected:
+    elif not hip_ok and rocm_detected:
         rocm_problems = [str(rocm.get("error") or "hipcc / ROCm 不可用")]
     rocm_version = ""
-    if rocm_ok:
+    if hip_ok:
         rocm_version = f"ROCm {rocm.get('version') or '已安装'}"
         if advice.get("legacy"):
             rocm_version += "（gfx803 兼容）"
     rocm_check = "可用性检测通过（hipcc / hipconfig）"
-    if rocm_ok and advice.get("arch"):
+    if rocm_incompatible:
+        rocm_check = "兼容性检测未通过（ROCm 与当前显卡不兼容）"
+    elif hip_ok and advice.get("arch"):
         rocm_check += f"；适配 {advice['arch']}"
         if advice.get("legacy"):
             rocm_check += "（ROCm 5.7 gfx803 兼容模式）"
+    # Real-probe extras (older fixtures omit these keys and keep the historical text): Clang
+    # major, gfx803 kernel support and the compatible MSVC STL used by Windows HIP builds.
+    try:
+        clang_major = int(rocm.get("clang_major") or 0)
+    except (TypeError, ValueError):
+        clang_major = 0
+    compat_stl = str(rocm.get("compat_stl") or "")
+    stl_notes: list[str] = []
+    if clang_major:
+        stl_notes.append(f"Clang {clang_major}")
+    if rocm.get("supports_gfx803"):
+        stl_notes.append("rocBLAS 含 gfx803 内核")
+    if compat_stl:
+        stl_notes.append(f"兼容 MSVC STL 已找到：{compat_stl}")
+    elif clang_major and clang_major < 20:
+        stl_notes.append("未找到兼容 MSVC STL（如 MSSTL-14.40），构建将使用 STL shim 回退")
+        stl_hint = (
+            "未找到与当前 Clang 兼容的 MSVC STL 头文件（如 MSSTL-14.40 或 VS 2022 的 14.4x include）；"
+            "构建将使用 STL shim 回退，若报 STL 头文件错误请安装 MSSTL-14.40 或设置 LLAMA_PANEL_MSSTL_DIR。"
+        )
+        recommendation = f"{recommendation}；{stl_hint}" if recommendation else stl_hint
+    if stl_notes:
+        rocm_check = f"{rocm_check}；" + "；".join(stl_notes)
     entries.append(
         _entry(
             "rocm",
             key,
             info,
             required=False,
-            ok=rocm_ok,
+            ok=hip_ok,
             applicable=key in ("windows", "linux")
-            and (rocm_ok or hip_ok or rocm_detected or any(gpu.get("vendor") == "amd" for gpu in gpus)),
+            and (hip_ok or rocm_detected or any(gpu.get("vendor") == "amd" for gpu in gpus)),
             path=str(rocm.get("path", "")),
             version=rocm_version,
             missing_detail=rocm_problems[0] if rocm_problems else "未检测到 ROCm / hipcc",
-            broken=bool((rocm_detected or hip_ok) and not rocm_ok),
+            broken=bool(rocm_detected and not hip_ok),
+            incompatible=rocm_incompatible,
             problems=rocm_problems,
             recommendation=recommendation,
+            fix_action=recommendation,
             check=rocm_check,
         )
     )
@@ -664,6 +828,10 @@ def missing_for_profile(profile: dict, info: dict | None = None) -> list[dict]:
     backend_component = {"hip": "rocm", "cuda": "cuda", "vulkan": "vulkan"}.get(backend)
     if backend_component and backend_component not in needed:
         needed.append(backend_component)
+    if backend == "hip" and _platform_key(info) == "windows" and "ninja" not in needed:
+        # Windows HIP builds use Ninja + clang; a stock GUI PATH has no cl.exe, but Ninja itself
+        # is mandatory and shipped/installable by the panel.
+        needed.append("ninja")
     return missing(needed, info)
 
 
@@ -695,6 +863,7 @@ def _github_assets(repo: str, job=None) -> tuple[str, list[dict]]:
                     "name": str(asset.get("name", "")),
                     "url": str(asset.get("browser_download_url", "")),
                     "size": int(asset.get("size", 0) or 0),
+                    "digest": str(asset.get("digest", "") or ""),
                 }
             )
         if not assets:
@@ -808,6 +977,63 @@ def _install_cmake(job, info: dict, entry: dict) -> None:
     _extract_archive(job, archive, dest, expected)
     if not (dest / expected).is_file():
         raise ToolchainError("CMake 解压后找不到可执行文件")
+
+
+def _asset_sha256(asset: dict) -> str:
+    digest = str(asset.get("digest") or "").strip()
+    if digest.lower().startswith("sha256:"):
+        return digest.split(":", 1)[1].strip()
+    return ""
+
+
+def _install_ninja(job, info: dict, entry: dict) -> None:
+    key = _platform_key(info)
+    if key == "darwin":
+        arch = "universal"
+    else:
+        arch = _arch_name()
+    suffix = NINJA_ASSET_SUFFIX.get((key, arch))
+    if not suffix:
+        raise ToolchainError(f"当前平台暂不支持自动下载 Ninja（{key}/{arch}）")
+    job.add_line("查询最新 Ninja 版本…")
+    tag, assets = _github_assets("ninja-build/ninja", job)
+    matches = [a for a in assets if a["name"] == suffix or a["name"].endswith("/" + suffix)]
+    if not matches:
+        raise ToolchainError(f"没有找到适用于 {key}/{arch} 的 Ninja 安装包")
+    asset = matches[0]
+    job.add_line(f"Ninja 版本：{tag}")
+    archive = _downloads_dir() / asset["name"]
+    expected_size = int(asset.get("size") or 0)
+    sha = _asset_sha256(asset)
+    cached = archive.is_file() and (not expected_size or archive.stat().st_size == expected_size)
+    if cached and sha and _sha256_file(archive).lower() != sha.lower():
+        archive.unlink(missing_ok=True)
+        cached = False
+    if cached:
+        job.add_line("使用已下载的 Ninja 安装包缓存")
+    else:
+        _download_file(job, asset["url"], archive, asset["name"], expected_size=expected_size)
+    if not archive.is_file():
+        raise ToolchainError("Ninja 安装包下载后不存在，请重试")
+    if sha:
+        job.add_line("校验 Ninja 安装包 SHA256…")
+        if _sha256_file(archive).lower() != sha.lower():
+            archive.unlink(missing_ok=True)
+            raise ToolchainError("Ninja 安装包校验失败（文件损坏或不完整），请重试")
+        job.add_line("SHA256 校验通过")
+    dest = current_platform().managed_tools_dir() / "ninja"
+    executable = "ninja.exe" if key == "windows" else "ninja"
+    job.progress = _progress_range(job)[1]
+    job.add_line(f"解压 Ninja 到 {dest}…")
+    _extract_archive(job, archive, dest, Path(executable))
+    target = dest / executable
+    if not target.is_file():
+        raise ToolchainError("Ninja 解压后找不到可执行文件")
+    if os.name == "posix":
+        try:
+            target.chmod(target.stat().st_mode | 0o111)
+        except OSError:
+            pass
 
 
 def _install_git_windows(job, info: dict, entry: dict) -> None:
@@ -1286,6 +1512,8 @@ def install_components(job, entries: list[dict], info: dict | None = None) -> No
         job.add_line(f"[{index}/{total}] 安装 {entry['label']}…")
         if component_id == "cmake":
             _install_cmake(job, info, entry)
+        elif component_id == "ninja":
+            _install_ninja(job, info, entry)
         elif component_id == "git":
             if key == "windows":
                 _install_git_windows(job, info, entry)

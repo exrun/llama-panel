@@ -173,6 +173,39 @@ def patch_asm_text(text: str) -> tuple[str, int]:
     return "".join(out), patched
 
 
+class HipLegacyError(RuntimeError):
+    """Compiler launcher failure that already carries source/step/arch context."""
+
+
+class ResponseFileError(ValueError):
+    """An ``@response`` file referenced by the compiler command could not be read."""
+
+
+DEFAULT_TIMEOUT = 600.0
+_TIMEOUT_ENV = "LP_HIP_LEGACY_TIMEOUT"
+_LOG_ENV = "LP_HIP_LEGACY_LOG"
+
+
+def _timeout_seconds() -> float:
+    raw = os.environ.get(_TIMEOUT_ENV, "").strip()
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            value = 0.0
+        if value > 0:
+            return value
+    return DEFAULT_TIMEOUT
+
+
+def _log_enabled() -> bool:
+    return os.environ.get(_LOG_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _context(source: str, step: str, arch: str) -> str:
+    return f"source={source or '?'} step={step} arch={arch or '?'}"
+
+
 def _find_source(args: list[str]) -> str:
     for arg in reversed(args):
         if not arg.startswith("-") and arg.lower().endswith((".cu", ".hip")):
@@ -187,10 +220,93 @@ def _value_after(args: list[str], flag: str) -> str:
     return ""
 
 
-def _run(cmd: list[str], label: str) -> subprocess.CompletedProcess:
-    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+def _offload_arch(args: list[str]) -> str:
+    """Return the first ``--offload-arch`` value in ``--offload-arch=X`` or separated form."""
+    for i, arg in enumerate(args):
+        if arg.startswith("--offload-arch="):
+            return arg.split("=", 1)[1].split(",")[0].strip()
+        if arg == "--offload-arch" and i + 1 < len(args):
+            return args[i + 1].split(",")[0].strip()
+    return ""
+
+
+def _split_response_file(text: str) -> list[str]:
+    """Split a clang response file with simple shell-like single/double quote handling."""
+    tokens: list[str] = []
+    current: list[str] = []
+    quote = ""
+    started = False
+    i = 0
+    length = len(text)
+    while i < length:
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif ch == "\\" and quote == '"' and i + 1 < length and text[i + 1] == '"':
+                current.append('"')
+                i += 1
+            else:
+                current.append(ch)
+        elif ch in ('"', "'"):
+            quote = ch
+            started = True
+        elif ch.isspace():
+            if started:
+                tokens.append("".join(current))
+                current = []
+                started = False
+        else:
+            current.append(ch)
+            started = True
+        i += 1
+    if started:
+        tokens.append("".join(current))
+    return tokens
+
+
+def _read_response_file(path_text: str) -> str:
+    path = Path(path_text)
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ResponseFileError(f"cannot read response file {path_text!r}: {exc}") from exc
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def expand_response_files(args: list[str], _depth: int = 0) -> list[str]:
+    """Expand ``@file`` arguments recursively (simple shell-like quoting)."""
+    if _depth > 8:
+        raise ResponseFileError("response file nesting is too deep")
+    expanded: list[str] = []
+    for arg in args:
+        if arg.startswith("@") and len(arg) > 1:
+            text = _read_response_file(arg[1:])
+            expanded.extend(expand_response_files(_split_response_file(text), _depth + 1))
+        else:
+            expanded.append(arg)
+    return expanded
+
+
+def _run(cmd: list[str], label: str, *, source: str = "", arch: str = "") -> subprocess.CompletedProcess:
+    timeout = _timeout_seconds()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise HipLegacyError(
+            f"{label} timed out after {timeout:g}s ({_context(source, label, arch)})"
+        ) from exc
+    except OSError as exc:
+        raise HipLegacyError(
+            f"{label} could not start {cmd[0]!r}: {exc} ({_context(source, label, arch)})"
+        ) from exc
     if proc.returncode != 0:
-        sys.stderr.write(f"[hip-legacy] {label} failed (exit {proc.returncode})\n")
+        sys.stderr.write(
+            f"[hip-legacy] {label} failed (exit {proc.returncode}; {_context(source, label, arch)})\n"
+        )
         if proc.stdout:
             sys.stderr.write(proc.stdout[-4000:] + "\n")
         if proc.stderr:
@@ -198,8 +314,27 @@ def _run(cmd: list[str], label: str) -> subprocess.CompletedProcess:
     return proc
 
 
+def _passthrough(
+    compiler: str,
+    args: list[str],
+    *,
+    source: str = "",
+    arch: str = "",
+    step: str = "passthrough",
+) -> int:
+    timeout = _timeout_seconds()
+    try:
+        return subprocess.call([compiler, *args], timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise HipLegacyError(f"{step} timed out after {timeout:g}s ({_context(source, step, arch)})") from exc
+    except OSError as exc:
+        raise HipLegacyError(
+            f"{step} could not start compiler {compiler!r}: {exc} ({_context(source, step, arch)})"
+        ) from exc
+
+
 def _strip_compile_args(args: list[str], source: str) -> tuple[list[str], list[str], list[str]]:
-    """Return (base_args, dep_args, output) with -x/-o/-c/dep/source removed."""
+    """Return (base_args, dep_args, output) with -x/-o/-c/dep/source/arch removed."""
     base: list[str] = []
     dep: list[str] = []
     output = ""
@@ -224,6 +359,9 @@ def _strip_compile_args(args: list[str], source: str) -> tuple[list[str], list[s
             dep += [arg, args[i + 1]]
             i += 2
             continue
+        if arg == "--offload-arch":
+            i += 2 if i + 1 < len(args) else 1
+            continue
         if arg.startswith("--offload-arch="):
             i += 1
             continue
@@ -233,16 +371,10 @@ def _strip_compile_args(args: list[str], source: str) -> tuple[list[str], list[s
 
 
 def compile_hip(compiler: str, args: list[str], source: str) -> int:
-    arch = ""
-    for arg in args:
-        if arg.startswith("--offload-arch="):
-            arch = arg.split("=", 1)[1].split(",")[0].strip()
-            break
-    if not arch:
-        arch = "gfx803"
+    arch = _offload_arch(args) or "gfx803"
     base, dep, output = _strip_compile_args(args, source)
     if not output:
-        return subprocess.call([compiler] + args)
+        return _passthrough(compiler, args, source=source, arch=arch, step="compile")
 
     bin_dir = Path(compiler).resolve().parent
     clang = str(bin_dir / ("clang.exe" if os.name == "nt" else "clang"))
@@ -273,14 +405,25 @@ def compile_hip(compiler: str, args: list[str], source: str) -> int:
                 str(raw_s),
             ],
             "device assembly",
+            source=source,
+            arch=arch,
         )
         if proc.returncode != 0:
             return proc.returncode
-        text, patched = patch_asm_text(raw_s.read_text(encoding="utf-8", errors="ignore"))
+        try:
+            text, patched = patch_asm_text(raw_s.read_text(encoding="utf-8", errors="ignore"))
+        except Exception as exc:  # noqa: BLE001 - preserve context for the build log
+            raise HipLegacyError(f"patch failed: {exc} ({_context(source, 'patch', arch)})") from exc
         if not patched:
             # Nothing to patch: let clang do its normal combined compile so the
             # object layout matches a stock build byte-for-byte.
-            return subprocess.call([compiler] + args)
+            if _log_enabled():
+                sys.stderr.write(f"[hip-legacy] no kernels patched ({_context(source, 'patch', arch)})\n")
+            return _passthrough(compiler, args, source=source, arch=arch, step="passthrough")
+        if _log_enabled():
+            sys.stderr.write(
+                f"[hip-legacy] patched {patched} kernel(s) ({_context(source, 'patch', arch)})\n"
+            )
         patched_s.write_text(text, encoding="utf-8")
 
         proc = _run(
@@ -297,6 +440,8 @@ def compile_hip(compiler: str, args: list[str], source: str) -> int:
                 str(dev_o),
             ],
             "assemble",
+            source=source,
+            arch=arch,
         )
         if proc.returncode != 0:
             return proc.returncode
@@ -318,9 +463,15 @@ def compile_hip(compiler: str, args: list[str], source: str) -> int:
                 str(dev_o),
             ],
             "device link",
+            source=source,
+            arch=arch,
         )
         if proc.returncode != 0:
             return proc.returncode
+        # The host triple and `-input=nul` below were validated with ROCm 5.7 on
+        # Windows (the original gfx803 target).  TODO(P0-1): derive the host triple and
+        # null input path per platform only after validating clang-offload-bundler on
+        # Linux/macOS; do not blindly change the known-good Windows invocation here.
         proc = _run(
             [
                 bundler,
@@ -332,6 +483,8 @@ def compile_hip(compiler: str, args: list[str], source: str) -> int:
                 f"-output={hipfb}",
             ],
             "bundle",
+            source=source,
+            arch=arch,
         )
         if proc.returncode != 0:
             return proc.returncode
@@ -352,7 +505,7 @@ def compile_hip(compiler: str, args: list[str], source: str) -> int:
             "-o",
             output,
         ]
-        proc = _run([compiler, *host_args], "host compile")
+        proc = _run([compiler, *host_args], "host compile", source=source, arch=arch)
         return proc.returncode
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -363,16 +516,27 @@ def main(argv: list[str]) -> int:
         sys.stderr.write("usage: hip_legacy_compile.py <compiler> <args...>\n")
         return 2
     compiler = argv[1]
-    args = argv[2:]
-    if not any(a.startswith("--offload-arch=") for a in args):
-        return subprocess.call([compiler] + args)
-    source = _find_source(args)
-    if not source or not any(x in args for x in ("-c",)):
-        return subprocess.call([compiler] + args)
+    source = ""
+    arch = ""
+    step = "launcher"
     try:
+        step = "response file"
+        args = expand_response_files(argv[2:])
+        arch = _offload_arch(args)
+        source = _find_source(args)
+        if not arch:
+            step = "passthrough"
+            return _passthrough(compiler, args, source=source, arch=arch, step=step)
+        if not source or "-c" not in args:
+            step = "passthrough"
+            return _passthrough(compiler, args, source=source, arch=arch, step=step)
+        step = "compile"
         return compile_hip(compiler, args, source)
     except Exception as exc:  # noqa: BLE001 - surface any failure to the build log
-        sys.stderr.write(f"[hip-legacy] failed: {exc}\n")
+        message = str(exc)
+        if not isinstance(exc, HipLegacyError):
+            message = f"{message} ({_context(source, step, arch)})"
+        sys.stderr.write(f"[hip-legacy] failed: {message}\n")
         return 1
 
 

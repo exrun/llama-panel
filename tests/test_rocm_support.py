@@ -150,7 +150,8 @@ def test_gfx803_without_community_kernels_stays_blocked():
         rocm_support.build_target("gfx803", "5.7.32000", "windows", rocm=info["rocm"])["level"] == "blocked"
     )
     entry = {e["id"]: e for e in toolchain.status(info)}["rocm"]
-    assert entry["ok"] is False and entry["state"] == "broken"
+    assert entry["ok"] is False and entry["state"] == "incompatible"
+    assert entry["incompatible"] is True and entry["broken"] is False
     assert "Vulkan" in entry["recommendation"]
 
 
@@ -190,10 +191,12 @@ def test_status_flags_installed_rocm_incompatible_with_gpu():
         },
     )
     entry = {e["id"]: e for e in toolchain.status(info)}["rocm"]
-    assert entry["ok"] is False and entry["state"] == "broken"
+    assert entry["ok"] is False and entry["state"] == "incompatible"
+    assert entry["incompatible"] is True and entry["broken"] is False
     assert "需要 ROCm 6.4" in entry["detail"]
     assert "6.4" in entry["recommendation"]
-    assert entry["check"] == "可用性检测未通过"
+    assert entry["check"] == "兼容性检测未通过（ROCm 与当前显卡不兼容）"
+    assert entry["fix_action"]
 
     info["rocm"] = dict(info["rocm"], version="7.1.0")
     entry = {e["id"]: e for e in toolchain.status(info)}["rocm"]

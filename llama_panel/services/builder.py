@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import sys
+import tempfile
 import time
+import uuid
 from pathlib import Path
 
 from ..platform import current as current_platform
-from . import compat, config, detect, gitrepo, installs, rocm_support, toolchain
+from ..platform.base import is_store_stub_path
+from . import compat, config, detect, gitrepo, installs, rocm_support, toolchain, verification
 from .tasks import Job, capture, run_command
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -107,23 +113,22 @@ def _add_msvc_utf8_option(env: dict, info: dict) -> None:
     """
     if platform_key(info) != "windows":
         return
-    flags = str(env.get("CL", ""))
+    flags = ""
+    for key in list(env):
+        if str(key).upper() == "CL":
+            if not flags:
+                flags = str(env[key] or "")
+            if key != "CL":
+                del env[key]
     lowered = flags.lower()
     if "/utf-8" in lowered or "/source-charset" in lowered:
+        env["CL"] = flags
         return
     env["CL"] = f"{flags} /utf-8".strip()
 
 
-def _prepend_windows_sdk_bin(env: dict, info: dict) -> None:
-    """Clang/lld-link needs mt.exe from the Windows SDK to embed manifests.
-
-    A GUI-launched process has no Developer Command Prompt environment, so the SDK's
-    ``bin\\<version>\\x64`` directory is not on PATH.  clang itself finds headers/libs via
-    the registry, but lld-link invokes ``mt.exe`` by name and fails with "unable to find
-    mt.exe in PATH" without this.
-    """
-    if platform_key(info) != "windows":
-        return
+def _windows_sdk_bin_dirs() -> list[str]:
+    """Locate Windows SDK ``bin\\<version>\\x64`` dirs that ship mt.exe (newest first)."""
     roots: list[Path] = []
     for env_name in ("WindowsSdkDir", "WindowsKitsDir"):
         value = os.environ.get(env_name)
@@ -148,9 +153,22 @@ def _prepend_windows_sdk_bin(env: dict, info: dict) -> None:
                 if (candidate / "mt.exe").is_file():
                     candidates.append(candidate)
                     break
-    if not candidates:
+    return [str(path) for path in candidates]
+
+
+def _prepend_windows_sdk_bin(env: dict, info: dict) -> None:
+    """Clang/lld-link needs mt.exe from the Windows SDK to embed manifests.
+
+    A GUI-launched process has no Developer Command Prompt environment, so the SDK's
+    ``bin\\<version>\\x64`` directory is not on PATH.  clang itself finds headers/libs via
+    the registry, but lld-link invokes ``mt.exe`` by name and fails with "unable to find
+    mt.exe in PATH" without this.
+    """
+    if platform_key(info) != "windows":
         return
-    extra = [str(path) for path in candidates]
+    extra = _windows_sdk_bin_dirs()
+    if not extra:
+        return
     path_value = str(env.get("PATH") or "")
     parts = path_value.split(os.pathsep) if path_value else []
     lowered = {part.lower() for part in parts}
@@ -158,7 +176,8 @@ def _prepend_windows_sdk_bin(env: dict, info: dict) -> None:
     if prepend:
         env["PATH"] = os.pathsep.join(prepend + parts)
     # Make the manifest tool discoverable for tools that read the variable directly.
-    env.setdefault("WindowsSdkVerBinPath", extra[0])
+    if not _env_has(env, "WindowsSdkVerBinPath"):
+        env["WindowsSdkVerBinPath"] = extra[0]
 
 
 def _cached_generator(build_dir: Path) -> str:
@@ -192,21 +211,273 @@ def _same_path(left: str, right: str) -> bool:
     return norm(left) == norm(right)
 
 
+BUILD_FINGERPRINT_FILE = ".llama-panel-build.json"
+
+_ARTIFACT_FILES = (
+    "CMakeCache.txt",
+    "build.ninja",
+    "rules.ninja",
+    ".ninja_deps",
+    ".ninja_log",
+    "compile_commands.json",
+    "cmake_install.cmake",
+    "CTestTestfile.cmake",
+    "install_manifest.txt",
+    BUILD_FINGERPRINT_FILE,
+)
+_ARTIFACT_DIRS = ("CMakeFiles", "bin", "lib", "Testing", "x64")
+_ARTIFACT_PATTERNS = (
+    ".ninja_*",
+    "*.ninja",
+    "*.sln",
+    "*.slnx",
+    "*.vcxproj",
+    "*.vcxproj.filters",
+    "*.vcxproj.user",
+    "*.vcproj",
+    "install_manifest_*.txt",
+    "*.dir",
+)
+
+
+def _force_remove_readonly(func, target, _exc):
+    try:
+        os.chmod(target, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+    except OSError:
+        pass
+    try:
+        func(target)
+    except OSError:
+        pass
+
+
+def _remove_build_path(path: Path) -> str:
+    """Remove a file/dir (readonly-safe, without following symlinks). Returns an error or ''."""
+    path = Path(path)
+    try:
+        if path.is_symlink():
+            path.unlink()
+            return ""
+        is_junction = getattr(path, "is_junction", None)
+        if callable(is_junction) and is_junction():
+            path.rmdir()
+            return ""
+    except OSError as exc:
+        return f"{path}：{exc}"
+    try:
+        if path.is_dir():
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=_force_remove_readonly)
+            else:
+                shutil.rmtree(path, onerror=_force_remove_readonly)
+        else:
+            try:
+                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
+            path.unlink()
+    except OSError as exc:
+        return f"{path}：{exc}"
+    try:
+        if path.exists() or path.is_symlink():
+            return f"{path}：删除后仍然存在"
+    except OSError as exc:
+        return f"{path}：{exc}"
+    return ""
+
+
+def clear_build_artifacts(build_dir: Path) -> list[str]:
+    """Delete known CMake/Ninja/Visual Studio build products inside ``build_dir``.
+
+    Only top-level, known generated files/directories are removed; nothing outside
+    ``build_dir`` is touched and a directory that looks like a source checkout is refused.
+    Returns human-readable failure reasons (empty list means success).
+    """
+    build_dir = Path(build_dir)
+    if not build_dir.is_dir():
+        return []
+    try:
+        if (build_dir / ".git").exists() or (build_dir / "CMakeLists.txt").is_file():
+            return [f"拒绝清理 {build_dir}：该目录看起来是源码目录而不是构建目录"]
+    except OSError as exc:
+        return [f"{build_dir}：无法检查目录：{exc}"]
+
+    targets: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(target: Path) -> None:
+        if target not in seen:
+            seen.add(target)
+            targets.append(target)
+
+    for name in _ARTIFACT_FILES:
+        target = build_dir / name
+        try:
+            if target.exists() or target.is_symlink():
+                add(target)
+        except OSError as exc:
+            return [f"{target}：{exc}"]
+    for name in _ARTIFACT_DIRS:
+        target = build_dir / name
+        try:
+            if target.is_dir() or target.is_symlink():
+                add(target)
+        except OSError:
+            continue
+    try:
+        children = list(build_dir.iterdir())
+    except OSError as exc:
+        return [f"{build_dir}：无法列出目录：{exc}"]
+    for child in children:
+        if child in seen:
+            continue
+        name = child.name.lower()
+        matched = any(fnmatch.fnmatch(name, pattern.lower()) for pattern in _ARTIFACT_PATTERNS)
+        if matched:
+            add(child)
+
+    errors: list[str] = []
+    for target in targets:
+        reason = _remove_build_path(target)
+        if reason:
+            errors.append(reason)
+    return errors
+
+
 def _clear_generator_cache(build_dir: Path) -> bool:
     """Delete CMakeCache.txt/CMakeFiles — CMake refuses to reuse a cache made by another generator."""
+    build_dir = Path(build_dir)
     cache = build_dir / "CMakeCache.txt"
     if not cache.is_file():
         return False
-    try:
-        cache.unlink()
-    except OSError:
+    errors = clear_build_artifacts(build_dir)
+    if errors:
         return False
-    shutil.rmtree(build_dir / "CMakeFiles", ignore_errors=True)
-    return True
+    return not cache.exists()
 
 
-def make_profile(repo: dict, backend: str, arch: str, info: dict) -> dict:
-    suffix = f"{backend}-{arch}" if arch else backend
+def _is_secret_key(name: str) -> bool:
+    return bool(
+        re.search(
+            r"(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_KEY|ACCESS_KEY|PRIVATE_KEY|COOKIE|AUTH)",
+            str(name or ""),
+            re.I,
+        )
+    )
+
+
+def _tool_snapshot(info: dict) -> dict:
+    """JSON-safe summary of detected tools (paths + versions)."""
+    tools = info.get("tools") or {}
+    snapshot: dict = {}
+    for name in (
+        "cmake",
+        "ninja",
+        "git",
+        "make",
+        "cc",
+        "c++",
+        "gcc",
+        "g++",
+        "clang",
+        "clang++",
+        "cl",
+        "msvc",
+        "vswhere",
+        "python3",
+        "pkg-config",
+    ):
+        entry = tools.get(name)
+        if not isinstance(entry, dict):
+            continue
+        path = str(entry.get("path") or "")
+        version = str(entry.get("version") or "")
+        if path or version:
+            snapshot[name] = {"path": path, "version": version}
+    rocm = info.get("rocm") or {}
+    if isinstance(rocm, dict) and rocm:
+        snapshot["rocm"] = {
+            key: rocm.get(key, "")
+            for key in ("version", "path", "clang", "clang_c", "clang_major", "compat_stl")
+        }
+    cuda = info.get("cuda") or {}
+    if isinstance(cuda, dict) and cuda:
+        snapshot["cuda"] = {key: cuda.get(key, "") for key in ("version", "path", "nvcc", "arch")}
+    return snapshot
+
+
+def _fingerprint_variables(variables: dict) -> dict:
+    result: dict = {}
+    for key, value in sorted((str(k), str(v)) for k, v in variables.items()):
+        if _is_secret_key(key):
+            result[key] = "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+        else:
+            result[key] = value
+    return result
+
+
+def build_fingerprint(
+    profile: dict,
+    info: dict,
+    generator: str,
+    variables: dict,
+    repo_path: str = "",
+) -> dict:
+    """Stable fingerprint of everything that invalidates an existing CMake build tree."""
+    data = {
+        "schema": 1,
+        "platform": platform_key(info),
+        "profile_id": str(profile.get("id") or ""),
+        "backend": str(profile.get("backend") or ""),
+        "arch": str(profile.get("arch") or ""),
+        "native": bool(profile.get("native", True)),
+        "repo_path": str(repo_path or ""),
+        "generator": str(generator or ""),
+        "variables": _fingerprint_variables(variables),
+        "tools": _tool_snapshot(info),
+    }
+    payload = json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    data["fingerprint"] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return data
+
+
+def _fingerprint_changes(old: dict, new: dict) -> list[str]:
+    changes: list[str] = []
+    for key in ("platform", "backend", "arch", "native", "generator", "repo_path"):
+        if old.get(key) != new.get(key):
+            changes.append(f"{key}: {old.get(key)!r} → {new.get(key)!r}")
+    old_vars = old.get("variables") or {}
+    new_vars = new.get("variables") or {}
+    for key in sorted(set(old_vars) | set(new_vars)):
+        if old_vars.get(key) != new_vars.get(key):
+            changes.append(f"变量 {key} 已变化")
+    old_tools = old.get("tools") or {}
+    new_tools = new.get("tools") or {}
+    for name in sorted(set(old_tools) | set(new_tools)):
+        if old_tools.get(name) != new_tools.get(name):
+            changes.append(f"工具 {name} 已变化")
+    return changes
+
+
+def _read_build_fingerprint(build_dir: Path) -> dict:
+    path = Path(build_dir) / BUILD_FINGERPRINT_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_build_fingerprint(build_dir: Path, fingerprint: dict) -> None:
+    path = Path(build_dir) / BUILD_FINGERPRINT_FILE
+    try:
+        config.atomic_write_json(path, fingerprint)
+    except (OSError, ValueError) as exc:
+        raise BuildError(f"写入构建指纹失败：{path}：{exc}") from exc
+
+
+def default_generator_for_backend(backend: str, info: dict) -> str:
+    """Default CMake generator for a backend on this machine."""
     generator = _default_generator(info)
     if backend == "cuda":
         # CUDA 13.1 (and older) cannot use VS 2026 (18.x); pick VS 2022 when both are present.
@@ -217,6 +488,13 @@ def make_profile(repo: dict, backend: str, arch: str, info: dict) -> dict:
         # so HIP profiles need Ninja.
         if (info.get("tools") or {}).get("ninja", {}).get("path"):
             generator = "Ninja"
+    return generator
+
+
+def make_profile(repo: dict, backend: str, arch: str, info: dict) -> dict:
+    suffix = f"{backend}-{arch}" if arch else backend
+    generator = default_generator_for_backend(backend, info)
+    threads = int((info.get("cpu") or {}).get("threads") or os.cpu_count() or 1)
     return {
         "id": config.new_id("pf"),
         "name": f"{backend_label(backend)} {arch}".strip(),
@@ -225,7 +503,7 @@ def make_profile(repo: dict, backend: str, arch: str, info: dict) -> dict:
         "arch": arch,
         "build_dir": str(Path(repo["path"]) / f"build-panel-{suffix}"),
         "generator": generator,
-        "jobs": min(info["cpu"]["threads"], 16),
+        "jobs": min(threads, 16),
         "native": True,
         "cmake_vars": {},
         "env": {},
@@ -288,6 +566,509 @@ def runtime_env(profile: dict, info: dict) -> dict:
     if profile.get("backend") != "hip":
         return {}
     return dict(hip_plan(profile, info).get("runtime_env") or {})
+
+
+# Environment variables kept for a GUI-launched build on Windows. Dropping the whole
+# environment breaks MSVC/SDK tools (INCLUDE/LIB/WindowsSdkDir/...) and proxies/CA bundles.
+_WINDOWS_ENV_KEEP = frozenset(
+    key.upper()
+    for key in (
+        # Windows / user basics
+        "SystemRoot",
+        "windir",
+        "SystemDrive",
+        "ComSpec",
+        "OS",
+        "PATHEXT",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "PROCESSOR_IDENTIFIER",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "USERNAME",
+        "USERDOMAIN",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "ALLUSERSPROFILE",
+        "PUBLIC",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
+        "CommonProgramW6432",
+        "ProgramW6432",
+        "SESSIONNAME",
+        "LOGONSERVER",
+        "PSModulePath",
+        "PATH",
+        # MSVC / Windows SDK / Visual Studio
+        "INCLUDE",
+        "LIB",
+        "LIBPATH",
+        "CL",
+        "_CL_",
+        "Platform",
+        "CommandPromptType",
+        "VCINSTALLDIR",
+        "VSINSTALLDIR",
+        "VCToolsInstallDir",
+        "VCToolsVersion",
+        "VisualStudioVersion",
+        "DevEnvDir",
+        "FrameworkDir",
+        "FrameworkVersion",
+        "Framework35Version",
+        "MSBuildSDKsPath",
+        "MSBuildExtensionsPath",
+        "WindowsSdkDir",
+        "WindowsSdkVerBinPath",
+        "WindowsSDKVersion",
+        "WindowsSDKLibVersion",
+        "UniversalCRTSdkDir",
+        "UCRTVersion",
+        "UCRTContentRoot",
+        "ExtensionSDKs",
+        "OneCoreTargetRoot",
+        "OneCoreSDKLocation",
+        "VCIDEInstallDir",
+        # proxy / CA / git
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "FTP_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "GIT_SSL_CAINFO",
+        "GIT_SSL_NO_VERIFY",
+        "GCM_INTERACTIVE",
+        "GIT_TERMINAL_PROMPT",
+        # CMake hints some tools rely on (e.g. Homebrew/prefix paths)
+        "CMAKE_PREFIX_PATH",
+        # GPU SDK hints
+        "CUDA_PATH",
+        "CUDA_HOME",
+        "HIP_PATH",
+        "ROCM_PATH",
+        "HIP_CLANG_PATH",
+        "VULKAN_SDK",
+        "VK_SDK_PATH",
+    )
+)
+_WINDOWS_ENV_PREFIX_KEEP = (
+    "VS",
+    "VC",
+    "MSVC",
+    "WINDOWS",
+    "UCRT",
+    "FRAMEWORK",
+    "EXTENSIONSDK",
+    "MSBUILD",
+    "DEVENV",
+    "WINSDK",
+    "ONECORE",
+    "VCTOOLS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+)
+
+# Keys that profile.env must never replace wholesale. PATH is merged instead.
+_ENV_PROTECTED_KEYS = frozenset(
+    key.upper()
+    for key in (
+        "PATH",
+        "CL",
+        "_CL_",
+        "INCLUDE",
+        "LIB",
+        "LIBPATH",
+        "SystemRoot",
+        "windir",
+        "SystemDrive",
+        "ComSpec",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "HIP_PATH",
+        "ROCM_PATH",
+        "WindowsSdkVerBinPath",
+        "WindowsSdkDir",
+        "VSINSTALLDIR",
+        "VCINSTALLDIR",
+        "VCToolsInstallDir",
+    )
+)
+
+_ENV_SNAPSHOT_KEYS = (
+    "VSLANG",
+    "CL",
+    "HIP_PATH",
+    "ROCM_PATH",
+    "HSA_OVERRIDE_GFX_VERSION",
+    "WindowsSdkVerBinPath",
+    "WindowsSdkDir",
+    "WindowsSDKVersion",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+)
+
+_WINDOWS_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]|^\\\\")
+_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@")
+
+
+def _keep_windows_env_key(key: str) -> bool:
+    upper = str(key).upper()
+    if upper in _WINDOWS_ENV_KEEP:
+        return True
+    return any(upper.startswith(prefix) for prefix in _WINDOWS_ENV_PREFIX_KEEP)
+
+
+def _env_has(env: dict, name: str) -> bool:
+    lowered = name.lower()
+    return any(str(key).lower() == lowered for key in env)
+
+
+def _env_get(env: dict, name: str) -> str:
+    if name in env:
+        return str(env[name])
+    lowered = name.lower()
+    for key, value in env.items():
+        if str(key).lower() == lowered:
+            return str(value)
+    return ""
+
+
+def _env_set(env: dict, name: str, value: str, case_insensitive: bool = True) -> None:
+    if case_insensitive:
+        for key in [key for key in env if str(key).lower() == name.lower() and key != name]:
+            del env[key]
+    env[name] = value
+
+
+def _env_take_path(env: dict, is_windows: bool) -> str:
+    keys = [key for key in env if (str(key).upper() == "PATH" if is_windows else key == "PATH")]
+    value = ""
+    for key in keys:
+        if not value:
+            value = str(env[key] or "")
+        del env[key]
+    return value
+
+
+def _split_path_list(value: str) -> list[str]:
+    parts: list[str] = []
+    for part in str(value or "").split(os.pathsep):
+        text = part.strip().strip('"')
+        if text:
+            parts.append(text)
+    return parts
+
+
+def _path_key(entry: str) -> str:
+    return os.path.normcase(os.path.normpath(str(entry).strip().strip('"')))
+
+
+def _organize_path(base_path: str, prepend: list[str], user_fragments: list[str]) -> str:
+    """Tool dirs + user fragments first, system PATH next, Store aliases moved to the end."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    store_entries: list[str] = []
+    store_seen: set[str] = set()
+
+    def add(entry: str) -> None:
+        text = str(entry or "").strip().strip('"')
+        if not text:
+            return
+        key = _path_key(text)
+        if key in seen:
+            return
+        seen.add(key)
+        ordered.append(text)
+
+    def add_store(entry: str) -> None:
+        text = str(entry or "").strip().strip('"')
+        if not text:
+            return
+        key = _path_key(text)
+        if key in seen or key in store_seen:
+            return
+        store_seen.add(key)
+        store_entries.append(text)
+
+    for entry in prepend:
+        add(entry)
+    for entry in user_fragments:
+        if is_store_stub_path(entry):
+            add_store(entry)
+        else:
+            add(entry)
+    for entry in _split_path_list(base_path):
+        if is_store_stub_path(entry):
+            add_store(entry)
+        else:
+            add(entry)
+    for entry in store_entries:
+        add(entry)
+    return os.pathsep.join(ordered)
+
+
+def _looks_absolute(path: str) -> bool:
+    text = str(path or "").strip().strip('"')
+    if not text:
+        return False
+    return os.path.isabs(text) or bool(_WINDOWS_ABS_RE.match(text))
+
+
+def _tool_bin_dirs(info: dict) -> list[str]:
+    """Absolute bin directories of the tools discovered by the environment probe."""
+    tools = info.get("tools") or {}
+    dirs: list[str] = []
+
+    def add_file(path: str) -> None:
+        text = str(path or "").strip().strip('"')
+        if not text or not _looks_absolute(text):
+            return
+        candidate = Path(text)
+        try:
+            parent = candidate if candidate.is_dir() else candidate.parent
+        except OSError:
+            parent = candidate.parent
+        if str(parent) not in ("", "."):
+            dirs.append(str(parent))
+
+    def add_dir(path: str) -> None:
+        text = str(path or "").strip().strip('"')
+        if text and _looks_absolute(text):
+            dirs.append(text)
+
+    for name in (
+        "cmake",
+        "ninja",
+        "git",
+        "make",
+        "cc",
+        "c++",
+        "gcc",
+        "g++",
+        "clang",
+        "clang++",
+        "cl",
+        "python3",
+        "pkg-config",
+    ):
+        entry = tools.get(name) or {}
+        if isinstance(entry, dict):
+            add_file(str(entry.get("path") or ""))
+    msvc = tools.get("msvc") or {}
+    if isinstance(msvc, dict):
+        add_file(str(msvc.get("path") or ""))
+    rocm = info.get("rocm") or {}
+    if isinstance(rocm, dict):
+        for key in ("clang", "clang_c", "hipcc", "hipconfig"):
+            add_file(str(rocm.get(key) or ""))
+        rocm_path = str(rocm.get("path") or "")
+        if rocm_path and _looks_absolute(rocm_path):
+            add_dir(str(Path(rocm_path) / "bin"))
+            add_dir(str(Path(rocm_path) / "hip" / "bin"))
+    cuda = info.get("cuda") or {}
+    if isinstance(cuda, dict):
+        add_file(str(cuda.get("nvcc") or ""))
+        cuda_path = str(cuda.get("path") or "")
+        if cuda_path and _looks_absolute(cuda_path):
+            add_dir(str(Path(cuda_path) / "bin"))
+    vulkan = info.get("vulkan") or {}
+    if isinstance(vulkan, dict):
+        add_file(str(vulkan.get("glslc") or ""))
+    if platform_key(info) == "windows":
+        dirs.extend(_windows_sdk_bin_dirs())
+    return dirs
+
+
+def env_protection_warnings(profile: dict) -> list[str]:
+    """Warnings for profile.env keys the build environment will not let it replace."""
+    warnings: list[str] = []
+    for key in profile.get("env") or {}:
+        text = str(key).strip()
+        if not text:
+            continue
+        upper = text.upper()
+        if upper == "PATH":
+            warnings.append(f"profile.env 的 {text} 已合并进受管 PATH（不会整体替换构建环境）")
+        elif upper in _ENV_PROTECTED_KEYS:
+            warnings.append(f"忽略 profile.env 中受保护的变量 {text}（由构建环境托管）")
+    return warnings
+
+
+def build_env(profile: dict, info: dict, base_env: dict | None = None) -> dict:
+    """Build a controlled configure/build environment.
+
+    Keeps the system/user variables MSVC/SDK/proxies need, prepends the absolute bin dirs
+    of the tools we detected, pushes Store alias dirs (WindowsApps) to the end of PATH and
+    merges profile.env without letting it replace PATH/CL/INCLUDE/... wholesale.
+    """
+    is_windows = platform_key(info) == "windows"
+    source = os.environ if base_env is None else base_env
+    if is_windows:
+        env = {str(key): str(value) for key, value in source.items() if _keep_windows_env_key(key)}
+    else:
+        env = {str(key): str(value) for key, value in source.items()}
+
+    system_path = _env_take_path(env, is_windows)
+    user_fragments: list[str] = []
+    for key, value in (profile.get("env") or {}).items():
+        if value is None:
+            continue
+        name = str(key).strip()
+        if not name:
+            continue
+        upper = name.upper()
+        if upper == "PATH":
+            user_fragments.extend(_split_path_list(str(value)))
+            continue
+        if upper in _ENV_PROTECTED_KEYS:
+            continue
+        _env_set(env, name, str(value), case_insensitive=is_windows)
+
+    env_path = _organize_path(system_path, _tool_bin_dirs(info), user_fragments)
+    if not env_path and not is_windows:
+        env_path = os.pathsep.join(["/usr/local/bin", "/usr/bin", "/bin"])
+    if env_path:
+        env["PATH"] = env_path
+    if is_windows and not _env_has(env, "VSLANG"):
+        env["VSLANG"] = "1033"
+    _add_msvc_utf8_option(env, info)
+    if is_windows:
+        _prepend_windows_sdk_bin(env, info)
+
+    if profile.get("backend") == "hip":
+        rocm_path = str((info.get("rocm") or {}).get("path") or "")
+        if rocm_path:
+            _env_set(env, "HIP_PATH", rocm_path)
+            _env_set(env, "ROCM_PATH", rocm_path)
+            rocm_bin = str(Path(rocm_path) / "bin")
+            parts = _split_path_list(_env_get(env, "PATH"))
+            if _path_key(rocm_bin) not in {_path_key(part) for part in parts}:
+                env["PATH"] = os.pathsep.join([rocm_bin, *parts]) if parts else rocm_bin
+    for name, value in runtime_env(profile, info).items():
+        if not _env_has(env, str(name)):
+            _env_set(env, str(name), str(value))
+    return env
+
+
+def _sanitize_env_value(name: str, value: str) -> str:
+    text = str(value if value is not None else "")
+    if _is_secret_key(name):
+        return "***"
+    if "://" in text and "@" in text:
+        text = _URL_CRED_RE.sub(r"\1***@", text)
+    return text
+
+
+def env_snapshot(env: dict) -> dict:
+    """Redacted snapshot of the build environment (no tokens/passwords)."""
+    snapshot: dict = {}
+    for name in _ENV_SNAPSHOT_KEYS:
+        value = _env_get(env, name)
+        if value:
+            snapshot[name] = _sanitize_env_value(name, value)
+    parts = _split_path_list(_env_get(env, "PATH"))
+    snapshot["PATH_entries"] = len(parts)
+    snapshot["PATH_head"] = parts[:8]
+    snapshot["store_aliases_at_end"] = bool(parts and is_store_stub_path(parts[-1]))
+    return snapshot
+
+
+def build_snapshot(
+    profile: dict,
+    info: dict,
+    generator: str,
+    variables: dict,
+    env: dict,
+    commit: str = "",
+    build_id: str = "",
+    repo_path: str = "",
+) -> dict:
+    """Reproducibility snapshot recorded in the build log and install manifest."""
+    key_variables: dict = {}
+    for key, value in sorted((str(k), str(v)) for k, v in (variables or {}).items()):
+        if _is_secret_key(key):
+            key_variables[key] = "***"
+        else:
+            key_variables[key] = value
+    return {
+        "build_id": str(build_id or ""),
+        "commit": str(commit or ""),
+        "profile": {
+            "id": str(profile.get("id") or ""),
+            "name": str(profile.get("name") or ""),
+            "backend": str(profile.get("backend") or ""),
+            "arch": str(profile.get("arch") or ""),
+            "native": bool(profile.get("native", True)),
+            "jobs": profile.get("jobs"),
+        },
+        "repo_path": str(repo_path or ""),
+        "platform": platform_key(info),
+        "generator": str(generator or ""),
+        "tools": _tool_snapshot(info),
+        "variables": key_variables,
+        "env": env_snapshot(env or {}),
+    }
+
+
+def _format_snapshot_lines(snapshot: dict) -> list[str]:
+    lines: list[str] = []
+    lines.append(f"生成器：{snapshot.get('generator') or '(CMake 默认)'}")
+    prof = snapshot.get("profile") or {}
+    commit = str(snapshot.get("commit") or "")
+    lines.append(
+        f"配置：{prof.get('name', '')} · {prof.get('backend', '')} {prof.get('arch', '')} · "
+        f"build_id={snapshot.get('build_id', '')} · commit={commit[:12] or 'unknown'}"
+    )
+    tools = snapshot.get("tools") or {}
+    for name in ("cmake", "ninja", "cl", "clang", "clang++", "gcc", "git", "msvc"):
+        entry = tools.get(name)
+        if isinstance(entry, dict) and (entry.get("path") or entry.get("version")):
+            lines.append(f"工具 {name}：{entry.get('path', '')}（{entry.get('version', '') or '版本未知'}）")
+    rocm = tools.get("rocm") or {}
+    if isinstance(rocm, dict) and (rocm.get("version") or rocm.get("clang")):
+        lines.append(f"ROCm：{rocm.get('version', '')} · clang={rocm.get('clang', '')}")
+    cuda = tools.get("cuda") or {}
+    if isinstance(cuda, dict) and (cuda.get("version") or cuda.get("nvcc")):
+        lines.append(f"CUDA：{cuda.get('version', '')} · nvcc={cuda.get('nvcc', '')}")
+    env = snapshot.get("env") or {}
+    if env:
+        pairs: list[str] = []
+        for key in sorted(env):
+            value = env[key]
+            if isinstance(value, dict):
+                pairs.append(f"{key}={json.dumps(value, ensure_ascii=False, sort_keys=True)}")
+            elif isinstance(value, list):
+                pairs.append(f"{key}={json.dumps(value, ensure_ascii=False)}")
+            else:
+                pairs.append(f"{key}={value}")
+        lines.append("环境快照：" + "；".join(pairs))
+    return lines
 
 
 # Compatibility header for ROCm < 6.3 SDKs that do not ship <hip/hip_fp8.h>. Current
@@ -404,6 +1185,12 @@ endif()
 """
 
 
+def _cmake_flag_path(value: str) -> str:
+    """Quote a filesystem path so CMake flags parsing keeps spaces in one argument."""
+    text = str(value).replace("\\", "/")
+    return '"' + text.replace('"', '\\"') + '"'
+
+
 def _write_text_if_changed(path: Path, text: str) -> None:
     try:
         if path.is_file() and path.read_text(encoding="utf-8", errors="ignore") == text:
@@ -414,19 +1201,161 @@ def _write_text_if_changed(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+def _is_risky_python_path(path: str) -> bool:
+    """True for WindowsApps aliases and reparse points that must not be executed."""
+    if not path:
+        return True
+    try:
+        parts = [part.lower() for part in Path(path).parts]
+    except (OSError, ValueError):
+        return True
+    if "windowsapps" in parts:
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attrs = int(getattr(info, "st_file_attributes", 0) or 0)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def _py_launcher_candidates() -> list[str]:
+    """Python executables reported by the Windows ``py -0p`` launcher."""
+    if os.name != "nt":
+        return []
+    launchers: list[str] = []
+    seen_launchers: set[str] = set()
+
+    def add_launcher(path: Path) -> None:
+        try:
+            if not path.is_file() or _is_risky_python_path(str(path)):
+                return
+            key = os.path.normcase(os.path.abspath(str(path)))
+        except OSError:
+            return
+        if key not in seen_launchers:
+            seen_launchers.add(key)
+            launchers.append(str(path))
+
+    for entry in str(os.environ.get("PATH") or "").split(os.pathsep):
+        folder = entry.strip().strip('"')
+        if folder:
+            add_launcher(Path(folder) / "py.exe")
+    windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or ""
+    if windir:
+        add_launcher(Path(windir) / "py.exe")
+
+    found: list[str] = []
+    for launcher in launchers:
+        rc, output = capture([launcher, "-0p"], timeout=5)
+        if rc != 0:
+            continue
+        for line in output.splitlines():
+            match = re.search(r"([A-Za-z]:\\.*?\.exe)\s*$", line.strip())
+            if match:
+                found.append(match.group(1))
+    return found
+
+
+def _registry_python_candidates() -> list[str]:
+    r"""Python executables registered in ``HK*\Software\Python\PythonCore``."""
+    if os.name != "nt":
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    found: list[str] = []
+    base = r"Software\Python\PythonCore"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(hive, base, 0, winreg.KEY_READ | view) as root:
+                    versions: list[str] = []
+                    index = 0
+                    while True:
+                        try:
+                            versions.append(winreg.EnumKey(root, index))
+                        except OSError:
+                            break
+                        index += 1
+            except OSError:
+                continue
+            for version in sorted(versions, reverse=True):
+                subkey = f"{base}\\{version}\\InstallPath"
+                try:
+                    with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ | view) as key:
+                        for name in ("ExecutablePath", ""):
+                            try:
+                                value, _ = winreg.QueryValueEx(key, name)
+                            except OSError:
+                                continue
+                            if not isinstance(value, str) or not value:
+                                continue
+                            exe = value if name else str(Path(value) / "python.exe")
+                            if Path(exe).is_file():
+                                found.append(exe)
+                except OSError:
+                    continue
+    return found
+
+
+def _common_python_candidates() -> list[str]:
+    """Well-known Python install locations that may not be on PATH."""
+    found: list[str] = []
+    if os.name == "nt":
+        roots: list[Path] = []
+        for env_name, tail in (
+            ("LOCALAPPDATA", Path("Programs") / "Python"),
+            ("ProgramFiles", Path()),
+            ("ProgramFiles(x86)", Path()),
+        ):
+            value = os.environ.get(env_name)
+            if value:
+                roots.append(Path(value) / tail)
+        for root in roots:
+            try:
+                entries = sorted(root.glob("Python3*"), reverse=True)
+            except OSError:
+                continue
+            for entry in entries:
+                exe = entry / "python.exe"
+                try:
+                    if exe.is_file():
+                        found.append(str(exe))
+                except OSError:
+                    continue
+    else:
+        for exe in (
+            "/usr/bin/python3",
+            "/usr/local/bin/python3",
+            "/opt/homebrew/bin/python3",
+            "/usr/bin/python",
+        ):
+            if Path(exe).is_file():
+                found.append(exe)
+    return found
+
+
 def _python_candidates() -> list[str]:
     """Ordered Python executables to try for the HIP compiler launcher.
 
     On Windows a project launched from Explorer often has the user's
     ``...\\Microsoft\\WindowsApps`` directory *before* the real Python entries in
-    PATH.  ``shutil.which("python")`` then returns the Microsoft Store app
-    execution alias, which is not an interpreter (it exits with 9009).  Scan
-    every PATH entry and let the caller verify each candidate by running it.
+    PATH.  Those entries are Microsoft Store app execution aliases (reparse points
+    that exit with 9009), not interpreters; they are filtered out before any process
+    is spawned.  Every remaining candidate is verified by actually running it.
     """
     candidates: list[str] = []
     seen: set[str] = set()
 
     def add(path: str) -> None:
+        if _is_risky_python_path(path):
+            return
         try:
             key = os.path.normcase(os.path.abspath(path))
         except OSError:
@@ -455,6 +1384,12 @@ def _python_candidates() -> list[str]:
                     add(str(candidate))
             except OSError:
                 continue
+    for path in _py_launcher_candidates():
+        add(path)
+    for path in _registry_python_candidates():
+        add(path)
+    for path in _common_python_candidates():
+        add(path)
     return candidates
 
 
@@ -464,7 +1399,8 @@ def _python_works(exe: str) -> bool:
         [exe, "-c", "import sys; print('ok' if sys.version_info >= (3, 10) else 'old')"],
         timeout=10,
     )
-    return rc == 0 and output.strip().splitlines()[-1:] == ["ok"]
+    lines = {line.strip() for line in output.splitlines()}
+    return rc == 0 and "ok" in lines
 
 
 def _launcher_python() -> str:
@@ -475,32 +1411,87 @@ def _launcher_python() -> str:
     return ""
 
 
-def _hip_legacy_assets(info: dict, required_version: str = "") -> tuple[str, str, str]:
-    """Create gfx803 compatibility headers, shadow HIP CMake package and compiler launcher.
+def _bundled_hip_launcher() -> str:
+    """Return the bundled helper executable path when running from a frozen bundle."""
+    if not getattr(sys, "frozen", False):
+        return ""
+    name = "llama-panel-hip-launcher.exe" if os.name == "nt" else "llama-panel-hip-launcher"
+    try:
+        candidate = Path(sys.executable).resolve().parent / name
+        if candidate.is_file():
+            return str(candidate)
+    except OSError:
+        return ""
+    return ""
+
+
+def _hip_legacy_launcher_script() -> Path:
+    return DATA_DIR / "hip_legacy_compile.py"
+
+
+def _resolve_hip_legacy_launcher() -> dict:
+    """Resolve the gfx803 launcher: bundled helper first, then real Python + script."""
+    bundled = _bundled_hip_launcher()
+    if bundled:
+        return {"kind": "bundled", "path": bundled, "script": ""}
+    script = _hip_legacy_launcher_script()
+    if not script.is_file():
+        raise BuildError(f"HIP 兼容编译器 launcher 脚本不存在：{script}")
+    python = _launcher_python()
+    if not python:
+        raise BuildError(
+            "ROCm 5.7 gfx803 兼容构建缺少编译器 launcher：未找到随包内置的 "
+            f"llama-panel-hip-launcher，也没有可用的 Python 3.10+ 解释器来运行 {script}"
+        )
+    return {"kind": "python", "path": python, "script": str(script)}
+
+
+def _hip_legacy_launcher_value(spec: dict) -> str:
+    """CMake ``CMAKE_CXX_COMPILER_LAUNCHER`` value for a resolved launcher spec."""
+    if spec.get("kind") == "python":
+        script = str(spec.get("script") or "")
+        return f"{spec['path']};{script}" if script else str(spec.get("path") or "")
+    return str(spec.get("path") or "")
+
+
+def _hip_legacy_launcher_metadata(value: str) -> dict:
+    """Manifest-friendly launcher metadata derived from the CMake launcher value."""
+    text = str(value or "")
+    if ";" in text:
+        python, _, script = text.partition(";")
+        return {"kind": "python", "path": python, "script": script}
+    if text:
+        return {"kind": "bundled", "path": text, "script": ""}
+    return {"kind": "", "path": "", "script": ""}
+
+
+def _hip_legacy_assets(
+    info: dict, required_version: str = "", require_launcher: bool = True
+) -> tuple[str, str, str]:
+    """Create gfx803 compatibility headers, shadow HIP CMake package and locate launcher.
 
     Returns ``(include_dir, hip_dir, launcher)``.  ``include_dir`` provides the
     ``hip/hip_fp8.h`` and ``hip/hip_bf16.h`` shims for current llama.cpp on ROCm 5.7.
     ``hip_dir`` is a shadow CMake package whose version file reports the version required
     by the checkout (e.g. 6.3) while including the real ROCm 5.7 HIP config, so
-    llama.cpp's version gate passes without editing the repository.  ``launcher`` is a
-    .cmd wrapper around ``hip_legacy_compile.py`` which pads kernel arguments to 16 bytes
-    to avoid the ROCm 5.7 Windows runtime crash on odd 8-byte arg slot counts.
+    llama.cpp's version gate passes without editing the repository.  ``launcher`` is
+    either the bundled ``llama-panel-hip-launcher`` helper or a CMake launcher list
+    ``"<python>;<script>"`` running ``hip_legacy_compile.py`` directly, which pads kernel
+    arguments to 16 bytes to avoid the ROCm 5.7 Windows runtime crash on odd 8-byte arg
+    slot counts.  Raises ``BuildError`` when no launcher is available.
     """
+    spec = _resolve_hip_legacy_launcher() if require_launcher else {}
+    launcher = _hip_legacy_launcher_value(spec) if spec else ""
     base = config.cache_dir() / "hip-legacy"
     include_dir = base / "include"
     _write_text_if_changed(include_dir / "hip" / "hip_fp8.h", _HIP_FP8_SHIM)
     _write_text_if_changed(include_dir / "hip" / "hip_bf16.h", _HIP_BF16_SHIM)
-
-    launcher = ""
-    script_src = DATA_DIR / "hip_legacy_compile.py"
-    python = _launcher_python()
-    if script_src.is_file() and python:
-        script_dst = base / "hip_legacy_compile.py"
-        _write_text_if_changed(script_dst, script_src.read_text(encoding="utf-8"))
-        cmd = base / "hip-compile-launcher.cmd"
-        content = f'@echo off\r\n"{python}" "{script_dst}" %*\r\n'
-        _write_text_if_changed(cmd, content)
-        launcher = str(cmd)
+    for stale in (base / "hip-compile-launcher.cmd", base / "hip_legacy_compile.py"):
+        try:
+            if stale.is_file():
+                stale.unlink()
+        except OSError:
+            pass
 
     hip_dir = ""
     rocm_path = str((info.get("rocm") or {}).get("path") or "")
@@ -574,7 +1565,7 @@ def _windows_hip_variables(profile: dict, info: dict, repo_path: str = "") -> di
     if stl_dir:
         # C:\Tools\MSSTL-14.40 style header-only MSVC STL compatible with Clang 17; VS 2026's
         # STL 14.5x rejects Clang < 20 and uses builtins that Clang 17 lacks.
-        flags += ["-nostdinc++", "-isystem", stl_dir]
+        flags += ["-nostdinc++", "-isystem", _cmake_flag_path(stl_dir)]
     else:
         # Fallback for machines without an older STL: bypass the STL version guard and
         # provide the two Clang 20 builtins used by MSVC STL 14.5x; disable implicit
@@ -591,14 +1582,15 @@ def _windows_hip_variables(profile: dict, info: dict, repo_path: str = "") -> di
     required = compat.hip_source_requirement(repo_path) if repo_path else ""
     include_dir, hip_dir, launcher = _hip_legacy_assets(info, required) if legacy else ("", "", "")
     if include_dir:
-        flags += [f"-I{include_dir.replace(chr(92), '/')}"]
+        flags += [f"-I{_cmake_flag_path(include_dir)}"]
     if legacy:
         variables["GGML_CUDA_FA"] = "OFF"
         variables["GGML_CCACHE"] = "OFF"
-        if launcher:
-            # Pad kernel args to 16 bytes via a split device-asm/host compile launcher
-            # (works around the ROCm 5.7 Windows runtime crash on odd arg slots).
-            variables["CMAKE_CXX_COMPILER_LAUNCHER"] = launcher
+        # Pad kernel args to 16 bytes via a split device-asm/host compile launcher
+        # (works around the ROCm 5.7 Windows runtime crash on odd arg slots).  The
+        # bundled helper exe is used when present; source runs pass a CMake launcher
+        # list "<python>;<script>" instead of a .cmd wrapper.
+        variables["CMAKE_CXX_COMPILER_LAUNCHER"] = launcher
         if hip_dir and required:
             installed = rocm_support.version_tuple(str(rocm.get("version") or ""))
             need = compat._major_minor(required)
@@ -609,7 +1601,79 @@ def _windows_hip_variables(profile: dict, info: dict, repo_path: str = "") -> di
     return variables
 
 
-def resolve_vars(profile: dict, info: dict, repo_path: str = "") -> dict:
+_BASE_MANAGED_CMAKE_VARS = frozenset(
+    {
+        "CMAKE_BUILD_TYPE",
+        "GGML_BUILD_TESTS",
+        "GGML_BUILD_EXAMPLES",
+        "LLAMA_BUILD_TESTS",
+        "LLAMA_BUILD_EXAMPLES",
+        "GGML_NATIVE",
+    }
+)
+HARD_PROTECTED_CMAKE_VARS = frozenset(
+    {
+        "CMAKE_CXX_COMPILER",
+        "CMAKE_C_COMPILER",
+        "CMAKE_HIP_COMPILER",
+        "CMAKE_CXX_COMPILER_LAUNCHER",
+        "hip_DIR",
+        "GGML_HIP",
+        "GGML_CUDA",
+        "GGML_VULKAN",
+        "GGML_METAL",
+        "GPU_TARGETS",
+        "GGML_HIP_MMQ_MFMA",
+        "CUDAToolkit_ROOT",
+        "CMAKE_CUDA_ARCHITECTURES",
+    }
+)
+LEGACY_PROTECTED_CMAKE_VARS = frozenset(
+    {
+        "CMAKE_POLICY_VERSION_MINIMUM",
+        "GGML_AVX",
+        "GGML_AVX2",
+        "GGML_FMA",
+        "GGML_F16C",
+        "GGML_BMI2",
+        "GGML_OPENMP",
+        "GGML_LLAMAFILE",
+        "GGML_CUDA_FA",
+        "GGML_CCACHE",
+        "CMAKE_CXX_FLAGS",
+        "CMAKE_CXX_FLAGS_RELEASE",
+        "CMAKE_C_FLAGS_RELEASE",
+        "CMAKE_C_FLAGS",
+    }
+)
+
+
+def protected_cmake_vars(profile: dict, info: dict) -> set[str]:
+    """CMake variables currently managed by the builder/backend that profile.cmake_vars
+    must not silently override."""
+    backend = str(profile.get("backend") or "cpu")
+    keys = set(_BASE_MANAGED_CMAKE_VARS) | set(HARD_PROTECTED_CMAKE_VARS)
+    template = load_backends().get(backend, {}).get("cmake", {})
+    keys.update(str(key) for key in template)
+    if backend == "hip" and (platform_key(info) == "windows" or rocm_support.legacy_mode(info)):
+        keys |= LEGACY_PROTECTED_CMAKE_VARS
+    return keys
+
+
+def cmake_var_warnings(profile: dict, info: dict) -> list[str]:
+    """Messages for profile.cmake_vars keys that will be ignored because the builder manages them."""
+    protected = protected_cmake_vars(profile, info)
+    warnings: list[str] = []
+    for key, value in (profile.get("cmake_vars") or {}).items():
+        if value in (None, ""):
+            continue
+        text = str(key)
+        if text in protected:
+            warnings.append(f"忽略 profile.cmake_vars 中受保护的变量 {text}（由后端/兼容构建托管）")
+    return warnings
+
+
+def _resolve_managed_vars(profile: dict, info: dict, repo_path: str = "") -> dict:
     variables = {
         "CMAKE_BUILD_TYPE": "Release",
         "GGML_BUILD_TESTS": "OFF",
@@ -644,7 +1708,7 @@ def resolve_vars(profile: dict, info: dict, repo_path: str = "") -> dict:
             variables.update(_windows_hip_variables(profile, info, repo_path))
         elif rocm_support.legacy_mode(info):
             required = compat.hip_source_requirement(repo_path) if repo_path else ""
-            _, hip_dir, _launcher = _hip_legacy_assets(info, required)
+            _, hip_dir, _launcher = _hip_legacy_assets(info, required, require_launcher=False)
             if hip_dir and required:
                 installed = rocm_support.version_tuple(str((info.get("rocm") or {}).get("version") or ""))
                 if compat._major_minor(required) > installed:
@@ -664,10 +1728,19 @@ def resolve_vars(profile: dict, info: dict, repo_path: str = "") -> dict:
             variables.setdefault("CUDAToolkit_ROOT", cuda_path)
         if str(profile.get("arch") or "").strip():
             variables["CMAKE_CUDA_ARCHITECTURES"] = str(profile.get("arch")).strip()
+    return variables
+
+
+def resolve_vars(profile: dict, info: dict, repo_path: str = "") -> dict:
+    variables = _resolve_managed_vars(profile, info, repo_path)
+    protected = protected_cmake_vars(profile, info)
     for key, value in (profile.get("cmake_vars") or {}).items():
         if value in (None, ""):
             continue
-        variables[str(key)] = str(value)
+        text = str(key)
+        if text in protected:
+            continue
+        variables[text] = str(value)
     return variables
 
 
@@ -793,19 +1866,24 @@ def preflight(profile: dict, repo: dict, info: dict) -> list[dict]:
                 "Windows HIP 构建需要 Ninja 生成器",
                 "ROCm clang++ 不能配合 Visual Studio 生成器；请安装 Ninja（例如 Strawberry Perl 自带或 winget install Ninja-build.Ninja）后重新检测",
             )
-        if rocm_support.legacy_mode(info):
-            if not _launcher_python():
+        if rocm_support.legacy_mode(info) and key == "windows":
+            try:
+                _resolve_hip_legacy_launcher()
+            except BuildError as exc:
                 add(
                     "error",
-                    "ROCm 5.7 gfx803 兼容构建需要 Python",
-                    "运行时需要 Python 执行内核参数对齐补丁（把奇数 8 字节参数槽补齐到 16 字节，避免 ROCm 5.7 Windows 运行时崩溃）"
-                    "；请安装真实 Python 并在 PATH 中提供可运行的 python.exe（Microsoft Store 的 WindowsApps 占位符会被跳过）",
+                    "ROCm 5.7 gfx803 兼容构建缺少编译器 launcher",
+                    str(exc) + "；请安装真实 Python 3.10+（Microsoft Store 的 WindowsApps 占位符会被跳过），"
+                    "或使用包含 llama-panel-hip-launcher 的打包版",
                 )
             add(
                 "info",
                 "已启用 ROCm 5.7 gfx803 兼容构建",
                 "使用 ROCm clang 17、兼容 STL 与 gfx803 编译参数；自动绕过 ROCm 6.3 版本门禁并修补内核参数对齐，无需切换仓库版本",
             )
+
+    for message in cmake_var_warnings(profile, info) + env_protection_warnings(profile):
+        add("warn", message, "由构建器托管的关键变量不会被 profile 覆盖，构建日志会记录实际使用值")
 
     disk_free = info.get("disk_free_gib", 100)
     if disk_free < 3:
@@ -842,38 +1920,138 @@ def diagnose(lines: list[str]) -> list[str]:
     return hints
 
 
-def _artifact_dir(build_dir: Path) -> Path:
+_LLAMA_BINARY_BASES = ("llama-cli", "llama-server")
+
+
+def _is_llama_binary_name(name: str) -> bool:
+    lowered = str(name or "").lower()
+    return any(lowered in (f"{base}", f"{base}.exe") for base in _LLAMA_BINARY_BASES)
+
+
+def _has_llama_binary(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        try:
+            if entry.is_file() and _is_llama_binary_name(entry.name):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _artifact_dir(build_dir: Path, generator: str = "") -> Path:
     """Locate built binaries. Multi-config generators (Visual Studio/Xcode) place them in
-    bin/<Config>/ instead of bin/."""
+    bin/<Config>/ instead of bin/.
+
+    Only accepts directories that actually contain llama-cli/llama-server. For single-config
+    generators (Ninja/Makefiles) a valid flat bin/ wins over stale bin/Release leftovers.
+    """
+    build_dir = Path(build_dir)
     bin_dir = build_dir / "bin"
     if not bin_dir.is_dir():
         raise BuildError(f"构建成功但找不到产物目录：{bin_dir}")
-    for config_name in ("Release", "RelWithDebInfo", "MinSizeRel", "Debug"):
-        candidate = bin_dir / config_name
-        if candidate.is_dir() and any(entry.is_file() for entry in candidate.iterdir()):
-            return candidate
-    return bin_dir
+    config_dirs = [
+        bin_dir / name
+        for name in ("Release", "RelWithDebInfo", "MinSizeRel", "Debug")
+        if _has_llama_binary(bin_dir / name)
+    ]
+    single_config = bool(generator) and not is_multi_config(generator)
+    if single_config and _has_llama_binary(bin_dir):
+        return bin_dir
+    if config_dirs:
+        return config_dirs[0]
+    if _has_llama_binary(bin_dir):
+        return bin_dir
+    raise BuildError(f"构建成功但产物目录中没有 llama-cli/llama-server 可执行文件：{bin_dir}")
 
 
-def _copy_install(build_dir: Path, dest: Path) -> int:
-    src = _artifact_dir(build_dir)
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True)
-    count = 0
-    for entry in src.iterdir():
-        if entry.is_dir():
-            continue
-        name = entry.name
-        if name.startswith("test-") or name.endswith((".a", ".o", ".d", ".lib", ".pdb", ".exp")):
-            continue
-        target = dest / name
-        if entry.is_symlink():
-            os.symlink(os.readlink(entry), target)
-        else:
-            shutil.copy2(entry, target)
-        count += 1
-    return count
+def _copy_install(build_dir: Path, dest: Path, generator: str = "") -> int:
+    """Copy built artifacts into ``dest`` atomically via a same-volume staging directory.
+
+    The previous installation is moved aside as a backup and restored if any step fails, so
+    a failed copy/rename never destroys an existing working install.
+    """
+    src = _artifact_dir(build_dir, generator=generator)
+    dest = Path(dest)
+    parent = dest.parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise BuildError(f"无法创建安装目录的父目录：{parent}：{exc}") from exc
+    try:
+        staging: Path | None = Path(tempfile.mkdtemp(prefix=f".{dest.name}.staging-", dir=str(parent)))
+    except OSError as exc:
+        raise BuildError(f"无法创建安装暂存目录（{parent}）：{exc}") from exc
+    backup = parent / f".{dest.name}.backup-{uuid.uuid4().hex[:12]}"
+    moved_old = False
+    try:
+        try:
+            entries = sorted(src.iterdir(), key=lambda path: path.name.lower())
+        except OSError as exc:
+            raise BuildError(f"无法读取产物目录 {src}：{exc}") from exc
+        count = 0
+        for entry in entries:
+            try:
+                if entry.is_dir():
+                    continue
+            except OSError:
+                continue
+            name = entry.name
+            if name.startswith("test-") or name.endswith((".a", ".o", ".d", ".lib", ".pdb", ".exp")):
+                continue
+            target = staging / name
+            if entry.is_symlink():
+                os.symlink(os.readlink(entry), target)
+            else:
+                shutil.copy2(entry, target)
+            count += 1
+        if count == 0:
+            raise BuildError(f"产物目录中没有可安装的文件：{src}")
+        if not _has_llama_binary(staging):
+            raise BuildError(f"安装暂存目录缺少 llama-cli/llama-server 可执行文件：{src}")
+        try:
+            if dest.exists() or dest.is_symlink():
+                os.replace(dest, backup)
+                moved_old = True
+        except OSError as exc:
+            raise BuildError(
+                f"无法替换现有安装（可能有正在运行的 llama-server 占用文件或权限不足）：{dest}：{exc}"
+            ) from exc
+        try:
+            os.replace(staging, dest)
+            staging = None
+        except OSError as exc:
+            restore_note = ""
+            if moved_old and backup.exists():
+                try:
+                    if dest.exists() or dest.is_symlink():
+                        _remove_build_path(dest)
+                    os.replace(backup, dest)
+                    moved_old = False
+                except OSError:
+                    restore_note = f"；旧安装备份保留在 {backup}"
+            raise BuildError(
+                f"无法启用新安装（目标可能被占用或权限不足）：{dest}：{exc}{restore_note}"
+            ) from exc
+        if moved_old and backup.exists():
+            _remove_build_path(backup)
+        return count
+    except BuildError:
+        raise
+    except OSError as exc:
+        raise BuildError(f"复制安装产物失败：{exc}") from exc
+    finally:
+        if staging is not None:
+            try:
+                if staging.exists():
+                    _remove_build_path(staging)
+            except OSError:
+                pass
 
 
 def build(
@@ -898,8 +2076,13 @@ def build(
             if item.get("hint"):
                 line += f"（{item['hint']}）"
             job.add_line(line)
+        elif item["level"] == "warn":
+            line = f"警告：{item['text']}"
+            if item.get("hint"):
+                line += f"（{item['hint']}）"
+            job.add_line(line)
 
-    tools = info["tools"]
+    tools = info.get("tools") or {}
     cmake = tools["cmake"]["path"]
     build_dir = Path(profile["build_dir"])
     build_dir.mkdir(parents=True, exist_ok=True)
@@ -907,40 +2090,59 @@ def build(
     configured_generator = str(profile.get("generator") or "")
     if generator != configured_generator:
         job.add_line(f"配置的生成器 {configured_generator} 在本机不可用，改用 {generator}")
-    variables = resolve_vars(profile, info, repo.get("path", ""))
-    cached_generator = _cached_generator(build_dir)
-    switch_reason = ""
-    if generator and cached_generator and cached_generator != generator:
-        switch_reason = f"生成器已从 {cached_generator} 切换为 {generator}"
-    else:
-        for name in ("CMAKE_CXX_COMPILER", "CMAKE_C_COMPILER", "hip_DIR"):
-            if name not in variables:
-                continue
-            cached_value = _cached_variable(build_dir, name)
-            if cached_value and not _same_path(cached_value, variables[name]):
-                switch_reason = f"{name} 已变更，已清理旧 CMake 缓存"
-                break
-    if switch_reason and _clear_generator_cache(build_dir):
-        job.add_line(switch_reason)
 
-    env = os.environ.copy()
-    env.update({str(k): str(v) for k, v in (profile.get("env") or {}).items()})
-    _add_msvc_utf8_option(env, info)
-    if profile.get("backend") == "hip":
-        _prepend_windows_sdk_bin(env, info)
-    if profile.get("backend") == "hip" and info["rocm"]["path"]:
-        rocm_path = str(info["rocm"]["path"])
-        env["HIP_PATH"] = rocm_path
-        env["ROCM_PATH"] = rocm_path
-        rocm_bin = str(Path(rocm_path) / "bin")
-        path_value = str(env.get("PATH") or "")
-        if rocm_bin and rocm_bin.lower() not in path_value.lower():
-            env["PATH"] = rocm_bin + os.pathsep + path_value
+    # Read the revision before configuring/building: a concurrent checkout during a long
+    # build must not mislabel the installed artifact.
+    rc, commit = gitrepo.run(repo["path"], ["rev-parse", "HEAD"], 20)
+    commit = commit.strip() if rc == 0 else ""
+    rc, subject = gitrepo.run(repo["path"], ["log", "-1", "--format=%s"], 20)
+    subject = subject.strip() if rc == 0 else ""
+    build_id = config.new_id("bld")
+
+    variables = resolve_vars(profile, info, repo.get("path", ""))
+    env = build_env(profile, info)
     # e.g. HSA_OVERRIDE_GFX_VERSION for gfx806 built as gfx803 on Linux; also needed by the
     # smoke test that runs the freshly built binary.
     plan_env = runtime_env(profile, info)
-    for name, value in plan_env.items():
-        env.setdefault(name, value)
+    snapshot = build_snapshot(
+        profile,
+        info,
+        generator,
+        variables,
+        env,
+        commit=commit,
+        build_id=build_id,
+        repo_path=repo.get("path", ""),
+    )
+    fingerprint = build_fingerprint(profile, info, generator, variables, repo.get("path", ""))
+
+    cached_generator = _cached_generator(build_dir)
+    cache_reasons: list[str] = []
+    old_fingerprint = _read_build_fingerprint(build_dir)
+    if old_fingerprint:
+        if old_fingerprint.get("fingerprint") != fingerprint.get("fingerprint"):
+            changes = _fingerprint_changes(old_fingerprint, fingerprint)
+            cache_reasons.append(
+                "构建配置/工具链指纹已变化" + ("：" + "；".join(changes[:8]) if changes else "")
+            )
+    elif cached_generator:
+        cache_reasons.append("检测到旧 CMake 缓存（缺少构建指纹）")
+    if generator and cached_generator and cached_generator != generator:
+        cache_reasons.append(f"生成器已从 {cached_generator} 切换为 {generator}")
+    for name in ("CMAKE_CXX_COMPILER", "CMAKE_C_COMPILER", "hip_DIR"):
+        if name not in variables:
+            continue
+        cached_value = _cached_variable(build_dir, name)
+        if cached_value and not _same_path(cached_value, variables[name]):
+            cache_reasons.append(f"{name} 已变更")
+    if cache_reasons:
+        cache_reasons = list(dict.fromkeys(cache_reasons))
+        cleanup_errors = clear_build_artifacts(build_dir)
+        if cleanup_errors:
+            for error in cleanup_errors:
+                job.add_line(f"清理失败：{error}")
+            raise BuildError("清理旧构建缓存失败：" + "；".join(cleanup_errors))
+        job.add_line("清理旧构建缓存：" + "；".join(cache_reasons))
 
     configure = [cmake, "-S", repo["path"], "-B", str(build_dir)]
     if generator:
@@ -951,12 +2153,17 @@ def build(
 
     job.progress = 0.01
     job.add_line(f"构建目录：{build_dir}")
+    job.add_line(f"源码版本：{commit[:12] or 'unknown'} {subject}".rstrip())
+    job.add_line(f"构建 ID：{build_id}")
+    for line in _format_snapshot_lines(snapshot):
+        job.add_line(line)
     rc = run_command(job, configure, env=env)
     if rc != 0:
         hints = diagnose(list(job.log))
         for hint in hints:
             job.add_line(f"提示：{hint}")
         raise BuildError("CMake 配置失败" + (f"（{hints[0]}）" if hints else ""))
+    _write_build_fingerprint(build_dir, fingerprint)
 
     job.progress = 0.10
     jobs = max(1, int(profile.get("jobs") or 1))
@@ -979,17 +2186,14 @@ def build(
         raise BuildError("编译失败" + (f"（{hints[0]}）" if hints else ""))
 
     job.progress = 0.88
-    rc, commit = gitrepo.run(repo["path"], ["rev-parse", "HEAD"], 20)
-    commit = commit.strip() if rc == 0 else ""
-    rc, subject = gitrepo.run(repo["path"], ["log", "-1", "--format=%s"], 20)
-    subject = subject.strip() if rc == 0 else ""
-
     short = commit[:7] or "unknown"
     dest = config.installs_dir() / f"{config.slugify(profile['name'])}-{short}"
     job.add_line(f"安装到：{dest}")
-    _copy_install(build_dir, dest)
+    _copy_install(build_dir, dest, generator=generator)
     job.progress = 0.94
 
+    launcher_meta = _hip_legacy_launcher_metadata(str(variables.get("CMAKE_CXX_COMPILER_LAUNCHER") or ""))
+    runtime_paths = installs.runtime_paths_for(str(profile.get("backend") or ""), info)
     meta = {
         "schema": 1,
         "name": f"{profile['name']} · {short}",
@@ -999,22 +2203,41 @@ def build(
         "commit": commit,
         "commit_subject": subject,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "build_id": build_id,
+        "generator": generator,
+        "launcher": launcher_meta,
         "build_dir": str(build_dir),
         "repo_path": repo["path"],
         "tools": {
-            "cmake": tools["cmake"]["version"],
-            "gcc": tools["gcc"]["version"],
-            "rocm": info["rocm"]["version"],
-            "cuda": info["cuda"]["version"],
+            "cmake": tools.get("cmake", {}).get("version", ""),
+            "gcc": tools.get("gcc", {}).get("version", ""),
+            "rocm": (info.get("rocm") or {}).get("version", ""),
+            "cuda": (info.get("cuda") or {}).get("version", ""),
         },
         "cmake_vars": variables,
         "runtime_env": plan_env,
+        "runtime_paths": runtime_paths,
+        "build_snapshot": snapshot,
     }
     if rocm_support.legacy_mode(info):
         meta["hip_legacy"] = True
-    installs.write_manifest(dest, meta)
+        launcher_value = str(variables.get("CMAKE_CXX_COMPILER_LAUNCHER") or "")
+        if not launcher_value:
+            try:
+                launcher_value = _hip_legacy_launcher_value(_resolve_hip_legacy_launcher())
+            except BuildError:
+                launcher_value = ""
+        meta["hip_legacy_launcher"] = _hip_legacy_launcher_metadata(launcher_value)
+    try:
+        installs.write_manifest(dest, meta)
+    except (OSError, ValueError) as exc:
+        cleanup_error = _remove_build_path(dest)
+        detail = f"（清理失败：{cleanup_error}）" if cleanup_error else ""
+        job.add_line(f"写入安装 manifest 失败：{exc}{detail}")
+        raise BuildError(f"写入安装 manifest 失败：{exc}") from exc
 
-    probed = installs.probe(dest, runtime_env=plan_env)
+    expected_backend = str(profile.get("backend") or "")
+    probed = installs.probe(dest, runtime_env=plan_env, expected_backend=expected_backend)
     if probed.get("error"):
         job.add_line(f"警告：冒烟测试失败：{probed['error']}")
         meta["probe_error"] = probed["error"]
@@ -1031,7 +2254,28 @@ def build(
         )
         if probed.get("backend") and probed["backend"] != "cpu":
             meta["backend"] = probed["backend"]
-    installs.write_manifest(dest, meta)
+    verify_result = verification.verify_install(
+        dest,
+        backend=expected_backend,
+        expected_backend=expected_backend,
+        runtime_env=plan_env,
+    )
+    verify_summary = verification.verification_summary(verify_result)
+    meta["verification"] = verify_result
+    meta["verification_summary"] = verify_summary
+    meta["verified"] = verify_result.get("status") == "verified"
+    job.add_line(f"验证：{verify_summary}")
+    if verify_result.get("status") == "failed":
+        meta["degraded"] = True
+        try:
+            installs.write_manifest(dest, meta)
+        except (OSError, ValueError) as exc:
+            job.add_line(f"警告：更新安装 manifest 失败：{exc}")
+        raise BuildError(f"构建完成但验证失败：{verify_result.get('error') or verify_summary}")
+    try:
+        installs.write_manifest(dest, meta)
+    except (OSError, ValueError) as exc:
+        job.add_line(f"警告：更新安装 manifest 失败：{exc}")
     job.progress = 0.99
 
     install = {
@@ -1050,6 +2294,8 @@ def build(
         "version_line": meta.get("version_line", ""),
         "toolchain": meta["tools"],
         "runtime_env": plan_env,
+        "runtime_paths": runtime_paths,
+        "verification": verify_result,
     }
     install = installs.upsert(cfg, install)
     profile["last_build"] = {
@@ -1057,6 +2303,7 @@ def build(
         "commit": commit,
         "result": "ok",
         "install_id": install["id"],
+        "verification": verify_result.get("status", ""),
     }
     cfg.save()
     job.result["install_id"] = install["id"]
