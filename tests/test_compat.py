@@ -777,7 +777,7 @@ def test_prepend_windows_sdk_bin_adds_mt_tool_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("ProgramFiles", str(tmp_path / "PF"))
     env = {"PATH": r"C:\Windows"}
     builder._prepend_windows_sdk_bin(env, {"platform": "windows"})
-    assert str(sdk_bin) in env["PATH"].split(";")
+    assert str(sdk_bin) in env["PATH"].split(os.pathsep)
     assert env["WindowsSdkVerBinPath"] == str(sdk_bin)
 
 

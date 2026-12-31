@@ -545,7 +545,7 @@ def test_build_snapshot_records_tools_and_redacts_secrets(tmp_path):
             [
                 "/tools/cmake/bin",
                 "/usr/bin",
-                "C:/Users/me/AppData/Local/Microsoft/WindowsApps",
+                "/Users/me/AppData/Local/Microsoft/WindowsApps",
             ]
         ),
     }

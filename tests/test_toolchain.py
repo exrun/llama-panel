@@ -166,6 +166,8 @@ def test_missing_for_profile_windows_hip_requires_ninja():
 def test_install_ninja_portable_zip_verifies_digest_and_rejects_bad_archives(monkeypatch, tmp_path):
     from llama_panel.platform import current as current_platform
 
+    monkeypatch.setattr(toolchain, "_arch_name", lambda: "x86_64")
+
     archive = tmp_path / "ninja-win.zip"
     with zipfile.ZipFile(archive, "w") as bundle:
         bundle.writestr("ninja.exe", "fake ninja binary")

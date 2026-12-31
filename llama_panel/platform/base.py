@@ -109,7 +109,7 @@ def is_store_stub_path(path) -> bool:
     """
     if not path:
         return False
-    text = os.path.normcase(str(path).replace("/", "\\")).rstrip("\\")
+    text = os.path.normcase(str(path).replace("/", "\\")).lower().rstrip("\\")
     return text.endswith("\\microsoft\\windowsapps") or "\\microsoft\\windowsapps\\" in text
 
 
